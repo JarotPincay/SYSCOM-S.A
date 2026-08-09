@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Extractor XML - Sysconsa",
-  "version": "1.0.0",
-  "description": "Descarga y envía automáticamente los XML del SRI a Supabase.",
+  "version": "1.2.0",
+  "description": "Descarga y procesa en masa los comprobantes del SRI hacia Supabase.",
   "action": {
     "default_popup": "popup.html",
     "default_icon": {
@@ -18,9 +18,10 @@
   ],
   "host_permissions": [
     "*://srienlinea.sri.gob.ec/*",
+    "https://cel.sri.gob.ec/*",
     "https://*.supabase.co/*"
   ],
   "background": {
     "service_worker": "background.js"
   }
-}
+} 
