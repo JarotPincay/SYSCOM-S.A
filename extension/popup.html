@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Syscon.S.A. Extractor</title>
+
+<style>
+  body { font-family: system-ui, sans-serif; width: 260px; padding: 16px; background:#0f1115; color:#e5e7eb; }
+  h3 { margin: 0 0 12px; font-size: 14px; color:#3ecf8e; }
+  input { width: 100%; box-sizing: border-box; padding: 8px; margin-bottom: 8px; border-radius: 6px; border: 1px solid #2a2f3a; background:#171a21; color:#e5e7eb; }
+  button { width: 100%; padding: 9px; border: none; border-radius: 6px; background:#3ecf8e; color:#0f1115; font-weight:600; cursor:pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #status { margin-top: 10px; font-size: 12px; min-height: 16px; }
+  .oculto { display: none; }
+  #sesionInfo { font-size: 12px; margin-bottom: 10px; color:#9ca3af; }
+  #logoutBtn { background: transparent; color:#9ca3af; border: 1px solid #2a2f3a; margin-top: 6px; }
+</style>
+</head>
+<body>
+  <h3>Sysconsa Extractor</h3>
+
+  <div id="loginView">
+    <input type="email" id="email" placeholder="Correo" />
+    <input type="password" id="password" placeholder="Contraseña" />
+    <button id="loginBtn">Iniciar sesión</button>
+  </div>
+
+  <div id="appView" class="oculto">
+    <div id="sesionInfo"></div>
+    <button id="extractBtn">Extraer comprobantes</button>
+    <button id="logoutBtn">Cerrar sesión</button>
+  </div>
+
+  <div id="status"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

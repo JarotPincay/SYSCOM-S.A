@@ -1,0 +1,111 @@
+// guardar-definitivo
+// El usuario decide guardar su borrador con un nombre. A partir de aquí los
+// datos pasan a facturas_sri (estado_analisis = PENDIENTE_ANALISIS) y quedan
+// listos para que el worker de Python los procese. El borrador se elimina.
+import { corsHeaders } from '../_shared/cors.ts'
+import {
+  crearClienteAdmin,
+  obtenerUsuarioDesdeRequest,
+  tieneSuscripcionActiva,
+  esSuperadmin,
+  registrarLog,
+} from '../_shared/auth.ts'
+
+function convertirFechaSQL(fechaTexto: string | null): string | null {
+  if (!fechaTexto) return null
+  const soloFecha = String(fechaTexto).trim().split(' ')[0]
+  const partes = soloFecha.split(/[\/-]/)
+  if (partes.length !== 3) return null
+  const [dia, mes, anio] = partes
+  if (!dia || !mes || !anio || anio.length !== 4) return null
+  return `${anio}-${mes.padStart(2, '0')}-${dia.padStart(2, '0')}`
+}
+
+Deno.serve(async (req) => {
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
+
+  try {
+    const { usuario, error: errorAuth } = await obtenerUsuarioDesdeRequest(req)
+    if (!usuario) {
+      return new Response(JSON.stringify({ error: errorAuth }), {
+        status: 401,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      })
+    }
+
+    const admin = crearClienteAdmin()
+    const [activa, superadmin] = await Promise.all([
+      tieneSuscripcionActiva(admin, usuario.id),
+      esSuperadmin(admin, usuario.id),
+    ])
+    if (!activa && !superadmin) {
+      return new Response(JSON.stringify({ error: 'Suscripción inactiva o vencida' }), {
+        status: 403,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      })
+    }
+
+    const { nombre } = await req.json()
+    if (!nombre || String(nombre).trim().length === 0) {
+      return new Response(JSON.stringify({ error: 'El guardado requiere un nombre' }), {
+        status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      })
+    }
+
+    const { data: borrador } = await admin
+      .from('borradores_analisis')
+      .select('datos')
+      .eq('usuario_id', usuario.id)
+      .maybeSingle()
+
+    const items: any[] = borrador?.datos?.items ?? []
+    if (items.length === 0) {
+      return new Response(JSON.stringify({ error: 'No hay datos en el borrador para guardar' }), {
+        status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      })
+    }
+
+    const registros = items.map((item) => ({
+      usuario_id: usuario.id,
+      nombre_guardado: String(nombre).trim(),
+      clave_acceso: item.claveAcceso,
+      ruc_emisor: item.ruc,
+      razon_social: item.razonSocial,
+      fecha_emision: convertirFechaSQL(item.fecha),
+      xml_original: item.xmlString,
+      estado_extraccion: item.xmlString ? 'XML_OBTENIDO' : 'XML_NO_DISPONIBLE',
+      estado_analisis: item.xmlString ? 'PENDIENTE_ANALISIS' : 'ERROR_PARSEO',
+      motivo_fallo: item.xmlString ? null : (item.motivoFallo ?? 'XML no disponible durante la extracción'),
+    }))
+
+    const { data: guardadas, error } = await admin
+      .from('facturas_sri')
+      .upsert(registros, { onConflict: 'usuario_id,clave_acceso' })
+      .select('id')
+
+    if (error) throw error
+
+    await admin.from('borradores_analisis').delete().eq('usuario_id', usuario.id)
+
+    await registrarLog(admin, {
+      usuarioId: usuario.id,
+      rolActor: 'usuario',
+      accion: 'GUARDAR_FACTURA',
+      entidad: 'factura',
+      detalle: { nombre_guardado: nombre, cantidad: registros.length },
+    })
+
+    return new Response(
+      JSON.stringify({ success: true, guardadas: guardadas?.length ?? registros.length }),
+      { headers: { ...corsHeaders, 'Content-Type': 'application/json' }, status: 200 }
+    )
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error)
+    return new Response(JSON.stringify({ error: msg }), {
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      status: 400,
+    })
+  }
+})

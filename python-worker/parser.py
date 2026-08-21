@@ -1,0 +1,146 @@
+"""
+Parser dinámico de comprobantes del SRI.
+
+Principio de diseño: NUNCA asumimos una ruta fija dentro del XML (nada de
+xml.find('a/b/c')). En vez de eso, convertimos el XML completo a un dict de
+Python y buscamos los tags que necesitamos RECURSIVAMENTE, sin importar en
+qué nivel de anidamiento estén ni cómo cambie la estructura entre versiones
+de esquema del SRI (1.0, 1.1, 2.0, 2.1, notas de crédito, retenciones, etc).
+
+Esto es lo que hace que el sistema sea "dinámico sin importar cuántas veces
+cambie la estructura del XML": si el SRI mueve un tag de lugar, lo seguimos
+encontrando. Si el SRI agrega un tag nuevo que no usamos, simplemente lo
+ignoramos (queda igual guardado en xml_parseado para consulta posterior).
+"""
+
+from typing import Any, Optional, List
+import xmltodict
+
+
+def xml_a_json_dinamico(xml_string: str) -> dict:
+    """Convierte cualquier XML del SRI a un dict de Python, sin asumir estructura fija."""
+    return xmltodict.parse(xml_string, dict_constructor=dict)
+
+
+def buscar_todos(nodo: Any, tag: str) -> List[Any]:
+    """Busca recursivamente TODAS las apariciones de un tag en cualquier nivel."""
+    encontrados: List[Any] = []
+    if isinstance(nodo, dict):
+        for clave, valor in nodo.items():
+            clave_limpia = clave.split(':')[-1]  # ignora prefijos de namespace, ej. "ec:importeTotal"
+            if clave_limpia == tag:
+                encontrados.append(valor)
+            encontrados.extend(buscar_todos(valor, tag))
+    elif isinstance(nodo, list):
+        for item in nodo:
+            encontrados.extend(buscar_todos(item, tag))
+    return encontrados
+
+
+def buscar_uno(nodo: Any, tag: str) -> Optional[Any]:
+    resultados = buscar_todos(nodo, tag)
+    return resultados[0] if resultados else None
+
+
+def _a_decimal(valor) -> Optional[float]:
+    """Convierte a float. Devuelve None explícito (nunca 0 silencioso) si falla,
+    para que un error de parseo NUNCA se disfrace de un total en cero."""
+    if valor is None:
+        return None
+    try:
+        return float(str(valor).replace(',', '.'))
+    except (TypeError, ValueError):
+        return None
+
+
+def es_retencion(xml_json: dict) -> bool:
+    return buscar_uno(xml_json, 'comprobanteRetencion') is not None
+
+
+def analizar_factura(xml_json: dict) -> dict:
+    """Extrae totales de una FACTURA (o nota de crédito/débito, que comparten
+    la misma forma de <totalImpuesto> y <detalle>), buscando tags dinámicamente."""
+    errores: List[str] = []
+
+    importe_total = _a_decimal(buscar_uno(xml_json, 'importeTotal'))
+    if importe_total is None:
+        errores.append('importeTotal no encontrado o inválido')
+
+    subtotal_0 = 0.0
+    subtotal_iva = 0.0
+    valor_iva = 0.0
+
+    bloques_impuesto = buscar_todos(xml_json, 'totalImpuesto')
+    for bloque in bloques_impuesto:
+        base = _a_decimal(buscar_uno(bloque, 'baseImponible')) or 0.0
+        val = _a_decimal(buscar_uno(bloque, 'valor')) or 0.0
+        if val > 0:
+            subtotal_iva += base
+            valor_iva += val
+        else:
+            subtotal_0 += base
+
+    productos = []
+    detalles = buscar_todos(xml_json, 'detalle')
+    for d in detalles:
+        desc = buscar_uno(d, 'descripcion')
+        cant = _a_decimal(buscar_uno(d, 'cantidad'))
+        precio = _a_decimal(buscar_uno(d, 'precioUnitario'))
+        if desc is not None:
+            productos.append({
+                'descripcion': str(desc).strip(),
+                'cantidad': cant,
+                'precio_unitario': precio,
+                'subtotal': round(cant * precio, 2) if cant is not None and precio is not None else None,
+            })
+
+    return {
+        'importe_total': importe_total,
+        'subtotal_0': round(subtotal_0, 2),
+        'subtotal_iva': round(subtotal_iva, 2),
+        'valor_iva': round(valor_iva, 2),
+        'retencion_renta': 0.0,
+        'retencion_iva': 0.0,
+        'productos': productos,
+        'errores': errores,
+    }
+
+
+def analizar_retencion(xml_json: dict) -> dict:
+    errores: List[str] = []
+    retencion_renta = 0.0
+    retencion_iva = 0.0
+
+    bloques = buscar_todos(xml_json, 'impuesto')
+    for bloque in bloques:
+        codigo = buscar_uno(bloque, 'codigo')
+        valor = _a_decimal(buscar_uno(bloque, 'valorRetenido')) or 0.0
+        if codigo == '1':
+            retencion_renta += valor
+        elif codigo == '2':
+            retencion_iva += valor
+
+    if not bloques:
+        errores.append('No se encontraron bloques <impuesto> en la retención')
+
+    return {
+        'importe_total': None,
+        'subtotal_0': 0.0,
+        'subtotal_iva': 0.0,
+        'valor_iva': 0.0,
+        'retencion_renta': round(retencion_renta, 2),
+        'retencion_iva': round(retencion_iva, 2),
+        'productos': [],
+        'errores': errores,
+    }
+
+
+def analizar_xml(xml_string: str) -> dict:
+    """Punto de entrada único: detecta el tipo de comprobante y lo analiza,
+    sin importar la versión de esquema del XML."""
+    xml_json = xml_a_json_dinamico(xml_string)
+    tipo = 'RETENCION' if es_retencion(xml_json) else 'FACTURA'
+    resultado = analizar_retencion(xml_json) if tipo == 'RETENCION' else analizar_factura(xml_json)
+    resultado['tipo'] = tipo
+    resultado['xml_parseado'] = xml_json
+    return resultado

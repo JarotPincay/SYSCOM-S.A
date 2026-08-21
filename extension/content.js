@@ -22,10 +22,17 @@ function extraerComprobantesDeTabla() {
   });
 
   if (listaExtraida.length > 0) {
-    chrome.runtime.sendMessage({
-      accion: "INICIAR_PROCESAMIENTO_MASIVO",
-      lista: listaExtraida
-    });
+    chrome.runtime.sendMessage(
+      { accion: "INICIAR_PROCESAMIENTO_MASIVO", lista: listaExtraida },
+      (respuesta) => {
+        if (respuesta?.exito) {
+          console.log('Sysconsa: procesamiento completado', respuesta.resumen);
+        } else {
+          console.error('Sysconsa: error en procesamiento', respuesta?.error);
+          alert('Error: ' + (respuesta?.error ?? 'desconocido'));
+        }
+      }
+    );
     alert(`Se encontraron ${listaExtraida.length} comprobantes. Procesando en segundo plano...`);
   } else {
     alert("No se encontraron comprobantes válidos en la tabla visible.");

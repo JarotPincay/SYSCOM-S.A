@@ -1,5 +1,0 @@
-{
-  "deno.enable": true,
-  "deno.lint": true,
-  "js/ts.experimental.useTsgo": false
-}

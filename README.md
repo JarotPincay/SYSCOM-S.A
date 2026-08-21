@@ -1,1 +1,123 @@
-"# SYSCOM-S.A" 
+# Sysconsa · Extractor SRI
+
+## Arquitectura
+
+```
+Extensión Chrome (login + extracción)
+        │  SOAP al SRI
+        ▼
+Edge Function: ingest-xml        → acumula en borradores_analisis (1 fila/usuario)
+        │
+        │  usuario revisa y presiona "Guardar" con un nombre
+        ▼
+Edge Function: guardar-definitivo → mueve todo a facturas_sri (PENDIENTE_ANALISIS)
+        │
+        ▼
+Worker Python (worker.py)         → ÚNICA fuente de verdad del parseo tributario
+        │  XML → JSON dinámico (parser.py, sin XPath fijo)
+        ▼
+facturas_totales / facturas_detalle / xml_parseado (ANALIZADO)
+        │
+        ▼
+Frontend (por construir) lee solo las tablas ya analizadas
+```
+
+Piezas de control de acceso:
+- `perfiles.es_superadmin` — define quién puede administrar suscripciones.
+- `suscripciones` — define si un usuario puede escribir en `facturas_sri` (RLS).
+- `logs_actividad` — auditoría de guardados y de cambios de suscripción.
+
+## Orden de despliegue
+
+### 1. Base de datos
+
+```bash
+# Desde el SQL editor de Supabase, o con la CLI:
+supabase db push --file sql/schema.sql
+```
+
+Después crea tu primer superadmin (reemplaza el UUID por el de tu usuario ya
+registrado en Supabase Auth):
+
+```sql
+insert into perfiles (id, es_superadmin, nombre_completo)
+values ('<uuid-del-usuario>', true, 'Tu nombre')
+on conflict (id) do update set es_superadmin = true;
+```
+
+Y actívate tú mismo una suscripción de prueba:
+
+```sql
+insert into suscripciones (usuario_id, estado, plan, fecha_inicio, fecha_fin)
+values ('<uuid-del-usuario>', 'activa', 'prueba', now(), now() + interval '30 days');
+```
+
+### 2. Edge Functions
+
+```bash
+cd supabase
+supabase functions deploy ingest-xml
+supabase functions deploy guardar-definitivo
+supabase functions deploy actualizar-borrador
+supabase functions deploy admin-actualizar-suscripcion
+```
+
+No necesitas configurar `SUPABASE_SERVICE_ROLE_KEY` manualmente: Supabase la
+inyecta automáticamente como variable de entorno en cada función desplegada.
+
+### 3. Worker de Python
+
+```bash
+cd python-worker
+python -m venv venv
+source venv/bin/activate  # o venv\Scripts\activate en Windows
+pip install -r requirements.txt
+cp .env.example .env   # y completa tus credenciales
+export $(cat .env | xargs)  # o usa python-dotenv si prefieres
+python worker.py
+```
+
+Déjalo corriendo (como servicio systemd, contenedor, o proceso en un VPS).
+Cada `WORKER_INTERVALO_SEGUNDOS` revisa si hay facturas `PENDIENTE_ANALISIS`
+y las procesa.
+
+### 4. Extensión de Chrome
+
+1. Edita `extension/background.js` y reemplaza `TU_ANON_KEY` por tu clave
+   anon pública de Supabase (Project Settings → API).
+2. Ve a `chrome://extensions`, activa "Modo desarrollador", y "Cargar
+   descomprimida" apuntando a la carpeta `extension/`.
+3. Abre el popup, inicia sesión con el mismo usuario que activaste en el
+   paso 1.
+4. Ve a `srienlinea.sri.gob.ec`, navega a la tabla de comprobantes, y
+   presiona "Extraer comprobantes".
+
+## Prueba de extremo a extremo
+
+1. Extrae unos pocos comprobantes desde el portal del SRI (con la extensión).
+2. Verifica en Supabase que `borradores_analisis` tiene una fila con tu
+   `usuario_id` y varios `items` en `datos`.
+3. Desde tu frontend (o con `curl`/Postman usando tu JWT), llama a
+   `guardar-definitivo` con un `nombre`:
+   ```bash
+   curl -X POST https://<proyecto>.supabase.co/functions/v1/guardar-definitivo \
+     -H "Authorization: Bearer <tu_access_token>" \
+     -H "apikey: <tu_anon_key>" \
+     -H "Content-Type: application/json" \
+     -d '{"nombre": "Enero 2026"}'
+   ```
+4. Verifica que `facturas_sri` tiene las filas nuevas con
+   `estado_analisis = PENDIENTE_ANALISIS` y que `borradores_analisis` quedó
+   vacío para ese usuario.
+5. Con el worker corriendo, en unos segundos debe cambiar a `ANALIZADO`, y
+   `facturas_totales`/`facturas_detalle` deben poblarse.
+6. Revisa `logs_actividad`: debe haber entradas `INGESTA_LOTE_BORRADOR` y
+   `GUARDAR_FACTURA`.
+
+## Pendiente (siguiente iteración)
+
+- Frontend que consuma `facturas_sri` + `facturas_totales` + `facturas_detalle`,
+  y que llame a `guardar-definitivo` / `actualizar-borrador`.
+- Integración de pagos (Stripe u otro) que dispare
+  `admin-actualizar-suscripcion` automáticamente vía webhook, en vez de manual.
+- Endpoint para que el superadmin liste suscripciones y logs desde un panel.
