@@ -42,7 +42,7 @@ where raw_data is not null;
 -- CAMBIA '<uuid-de-tu-usuario>' por el UUID real de tu usuario en auth.users.
 update facturas_sri
 set nombre_guardado = coalesce(nombre_guardado, 'Importado (migración)'),
-    usuario_id = coalesce(usuario_id, '<c3539795-8436-4be7-9e84-28ac87f22e68>'::uuid)
+    usuario_id = coalesce(usuario_id, 'c3539795-8436-4be7-9e84-28ac87f22e68'::uuid)
 where nombre_guardado is null or usuario_id is null;
 
 -- Ahora sí, endurece las restricciones
