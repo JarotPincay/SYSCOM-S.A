@@ -2,6 +2,7 @@
 const SUPABASE_URL = "https://ivlpkditjwbsvoeyxeqo.supabase.co";
 const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Iml2bHBrZGl0andic3ZvZXl4ZXFvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQyNTE2MzUsImV4cCI6MjA5OTgyNzYzNX0.xMrctL5aj6aZM0Y3sMEFBjhRLPy_Sj5uQcUr5Q0ZZzI"; // <-- Sustituir por clave anon public
 const URL_INGESTA = `${SUPABASE_URL}/functions/v1/ingest-xml`;
+const URL_LOGIN = `${SUPABASE_URL}/auth/v1/token?grant_type=password`;
 const URL_REFRESH = `${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`;
 
 const BATCH_SOAP_SIZE = 3;   // Peticiones SOAP simultáneas al SRI
