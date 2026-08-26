@@ -159,9 +159,20 @@ async function consultarSoapSRI(claveAcceso, nombreCampo = 'claveAccesoComproban
       return { xmlString: null, motivoFallo: 'SOAP_FAULT: ' + mensaje };
     }
 
-    const match = xmlText.match(/<comprobante><!\[CDATA\[([\s\S]*?)\]\]><\/comprobante>/);
+   const match = xmlText.match(/<comprobante>([\s\S]*?)<\/comprobante>/);
     if (!match) return { xmlString: null, motivoFallo: 'SIN_AUTORIZACION' };
-    return { xmlString: match[1], motivoFallo: null };
+
+    // El SRI devuelve el XML con entidades HTML escapadas (&lt; &gt; etc.),
+    // no envuelto en CDATA. Hay que desescaparlo para tener el XML real.
+    const xmlDesescapado = match[1]
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&apos;/g, "'")
+      .replace(/&amp;/g, '&');
+
+    return { xmlString: xmlDesescapado, motivoFallo: null };
+
   } catch (e) {
     return { xmlString: null, motivoFallo: 'ERROR_RED: ' + e.message };
   }
