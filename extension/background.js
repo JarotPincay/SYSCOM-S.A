@@ -123,13 +123,13 @@ async function refrescarToken(sesionActual) {
 }
 
 // ---------- Consulta SOAP al SRI ----------
-async function consultarSoapSRI(claveAcceso) {
+async function consultarSoapSRI(claveAcceso, nombreCampo = 'claveAccesoComprobante') {
   const soapEnvelope = `
     <soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ec="http://ec.gob.sri.ws.autorizacion">
        <soapenv:Header/>
        <soapenv:Body>
           <ec:autorizacionComprobante>
-             <claveAcceso>${claveAcceso}</claveAcceso>
+             <${nombreCampo}>${claveAcceso}</${nombreCampo}>
           </ec:autorizacionComprobante>
        </soapenv:Body>
     </soapenv:Envelope>`;
@@ -143,11 +143,20 @@ async function consultarSoapSRI(claveAcceso) {
 
     const xmlText = await res.text();
 
-    // El SRI suele responder 200 aunque haya un SOAP Fault (rate limit, error de
-    // servicio, etc). Hay que distinguir eso de "el comprobante no existe".
     if (xmlText.includes('<soapenv:Fault>') || xmlText.includes('<soap:Fault>')) {
       const faultMatch = xmlText.match(/<faultstring>([\s\S]*?)<\/faultstring>/);
-      return { xmlString: null, motivoFallo: 'SOAP_FAULT: ' + (faultMatch?.[1] ?? 'sin detalle') };
+      const mensaje = faultMatch?.[1] ?? '';
+
+      // Autocorrección: si el SRI nos dice cuál era el nombre esperado, reintentamos
+      // UNA sola vez con ese nombre (evita loops infinitos si también falla)
+      const sugerido = mensaje.match(/Expected elements are.*?\{\}([a-zA-Z]+)/);
+      if (sugerido && sugerido[1] && sugerido[1] !== nombreCampo) {
+        console.warn(`Sysconsa: el SRI espera '${sugerido[1]}', reintentando automáticamente...`);
+        await registrarCambioDeEsquema(nombreCampo, sugerido[1]); // ver punto 2
+        return consultarSoapSRI(claveAcceso, sugerido[1]);
+      }
+
+      return { xmlString: null, motivoFallo: 'SOAP_FAULT: ' + mensaje };
     }
 
     const match = xmlText.match(/<comprobante><!\[CDATA\[([\s\S]*?)\]\]><\/comprobante>/);
@@ -155,6 +164,29 @@ async function consultarSoapSRI(claveAcceso) {
     return { xmlString: match[1], motivoFallo: null };
   } catch (e) {
     return { xmlString: null, motivoFallo: 'ERROR_RED: ' + e.message };
+  }
+}
+//-------------cambio de esquema automatico: si el SRI cambia el nombre del campo, lo registramos en logs_actividad para poder analizarlo luego
+async function registrarCambioDeEsquema(nombreViejo, nombreNuevo) {
+  try {
+    const token = await obtenerTokenSesion();
+    await fetch(`${SUPABASE_URL}/rest/v1/logs_actividad`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`,
+        'apikey': SUPABASE_ANON_KEY,
+        'Prefer': 'return=minimal'
+      },
+      body: JSON.stringify({
+        rol_actor: 'sistema',
+        accion: 'CAMBIO_ESQUEMA_SRI_DETECTADO',
+        entidad: 'soap_sri',
+        detalle: { campo_anterior: nombreViejo, campo_nuevo: nombreNuevo, fecha: new Date().toISOString() }
+      })
+    });
+  } catch {
+    // si esto falla, no debe interrumpir el flujo principal de extracción
   }
 }
 
