@@ -1,5 +1,19 @@
 console.log('SYSCONSA: puente.js activo, escuchando submits interceptados');
 
+
+function detectarClienteRuc(xmlTexto) {
+  // FACTURA: el cliente es el comprador
+  const compradorMatch = xmlTexto.match(/<identificacionComprador>([\s\S]*?)<\/identificacionComprador>/);
+  if (compradorMatch) return compradorMatch[1].trim();
+
+  // RETENCIÓN: el cliente es el sujeto retenido (el vendedor)
+  const retenidoMatch = xmlTexto.match(/<identificacionSujetoRetenido>([\s\S]*?)<\/identificacionSujetoRetenido>/);
+  if (retenidoMatch) return retenidoMatch[1].trim();
+
+  return null;
+}
+
+
 window.addEventListener('message', async (e) => {
   if (e.data?.tipo !== 'SYSCONSA_SUBMIT_INTERCEPTADO') return;
 
@@ -25,7 +39,13 @@ window.addEventListener('message', async (e) => {
         const xmlFactura = compMatch
           ? compMatch[1].replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&')
           : null;
-        window.postMessage({ tipo: 'SYSCONSA_XML_LISTO', xmlString: xmlFactura, motivoFallo: xmlFactura ? null : 'SIN_COMPROBANTE_EN_RESPUESTA' }, '*');
+          
+        window.postMessage({
+          tipo: 'SYSCONSA_XML_LISTO',
+          xmlString: xmlFactura,
+          motivoFallo: xmlFactura ? null : 'SIN_COMPROBANTE_EN_RESPUESTA',
+          clienteRuc: xmlFactura ? detectarClienteRuc(xmlFactura) : null
+        }, '*');
       } else {
         window.postMessage({ tipo: 'SYSCONSA_XML_LISTO', xmlString: null, motivoFallo: 'NO_AUTORIZADO' }, '*');
       }

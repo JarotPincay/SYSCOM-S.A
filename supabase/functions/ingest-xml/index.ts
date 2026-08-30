@@ -54,6 +54,7 @@ Deno.serve(async (req) => {
       fecha: item.fecha,
       xmlString: item.xmlString ?? null,
       motivoFallo: item.motivoFallo ?? null,
+      clienteRuc: item.clienteRuc ?? null,
     }))
 
     // upsert por claveAcceso dentro del arreglo del borrador (sin duplicar filas)
