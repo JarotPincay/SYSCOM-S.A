@@ -24,5 +24,19 @@
   ],
   "background": {
     "service_worker": "background.js"
+  },
+
+  "content_scripts": [
+  {
+    "matches": ["*://srienlinea.sri.gob.ec/*"],
+    "js": ["interceptor.js"],
+    "world": "MAIN",
+    "run_at": "document_start"
+  },
+  {
+    "matches": ["*://srienlinea.sri.gob.ec/*"],
+    "js": ["puente.js"],
+    "run_at": "document_start"
   }
+]
 }

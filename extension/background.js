@@ -5,9 +5,9 @@ const URL_INGESTA = `${SUPABASE_URL}/functions/v1/ingest-xml`;
 const URL_LOGIN = `${SUPABASE_URL}/auth/v1/token?grant_type=password`;
 const URL_REFRESH = `${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`;
 
-const BATCH_SOAP_SIZE = 3;   // Peticiones SOAP simultáneas al SRI
+//const BATCH_SOAP_SIZE = 3;   // Peticiones SOAP simultáneas al SRI
 const BULK_DB_SIZE = 25;     // Registros por paquete enviados a Supabase
-const PAUSA_MS = 300;        // Pausa entre lotes SOAP
+//const PAUSA_MS = 300;        // Pausa entre lotes SOAP
 const MAX_INTENTOS_ENVIO = 3;
 const ALARMA_COLA = 'procesar-cola-sri';
 
@@ -31,8 +31,8 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 // ---------- Mensajería con popup/content ----------
 chrome.runtime.onMessage.addListener((mensaje, sender, sendResponse) => {
-  if (mensaje.accion === "INICIAR_PROCESAMIENTO_MASIVO") {
-    gestionarColaProcesamiento(mensaje.lista)
+  if (mensaje.accion === "ENVIAR_LOTE_A_SUPABASE") {
+    enviarConReintento(mensaje.lista)
       .then(res => sendResponse({ exito: true, resumen: res }))
       .catch(err => sendResponse({ exito: false, error: err.message }));
     return true;
@@ -123,7 +123,7 @@ async function refrescarToken(sesionActual) {
 }
 
 // ---------- Consulta SOAP al SRI ----------
-async function consultarSoapSRI(claveAcceso, nombreCampo = 'claveAccesoComprobante') {
+/*async function consultarSoapSRI(claveAcceso, nombreCampo = 'claveAccesoComprobante') {
   const soapEnvelope = `
     <soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ec="http://ec.gob.sri.ws.autorizacion">
        <soapenv:Header/>
@@ -177,6 +177,7 @@ async function consultarSoapSRI(claveAcceso, nombreCampo = 'claveAccesoComproban
     return { xmlString: null, motivoFallo: 'ERROR_RED: ' + e.message };
   }
 }
+  */
 //-------------cambio de esquema automatico: si el SRI cambia el nombre del campo, lo registramos en logs_actividad para poder analizarlo luego
 async function registrarCambioDeEsquema(nombreViejo, nombreNuevo) {
   try {
@@ -202,7 +203,7 @@ async function registrarCambioDeEsquema(nombreViejo, nombreNuevo) {
 }
 
 // ---------- Cola resumible ----------
-async function gestionarColaProcesamiento(listaTotal) {
+/*async function gestionarColaProcesamiento(listaTotal) {
   if (listaTotal) {
     await chrome.storage.local.set({
       colaPendiente: listaTotal,
@@ -242,6 +243,7 @@ async function gestionarColaProcesamiento(listaTotal) {
   const { resumenProceso } = await chrome.storage.local.get('resumenProceso');
   return resumenProceso ?? { total: 0, procesados: 0 };
 }
+*/
 
 async function enviarConReintento(paquete, intentos = MAX_INTENTOS_ENVIO) {
   const token = await obtenerTokenSesion();
