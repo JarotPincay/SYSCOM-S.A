@@ -46,7 +46,11 @@ Deno.serve(async (req) => {
     if (errorConsulta) throw errorConsulta
 
     const itemsPrevios: any[] = (borradoresActuales ?? []).flatMap(
-      (borrador: any) => borrador.datos?.items ?? []
+      (borrador: any) =>
+        (borrador.datos?.items ?? []).map((item: any) => ({
+          ...item,
+          clienteIdentificacion: item.clienteIdentificacion ?? item.clienteRuc ?? borrador.cliente_identificacion ?? null,
+        }))
     )
 
     const itemsNuevos = lote.map((item: any) => ({
@@ -56,7 +60,7 @@ Deno.serve(async (req) => {
       fecha: item.fecha,
       xmlString: item.xmlString ?? null,
       motivoFallo: item.motivoFallo ?? null,
-      clienteRuc: item.clienteRuc ?? null,
+      clienteIdentificacion: item.clienteIdentificacion ?? item.clienteRuc ?? null,
     }))
 
     // upsert por claveAcceso dentro del arreglo del borrador (sin duplicar filas)
@@ -68,18 +72,18 @@ Deno.serve(async (req) => {
 
     const itemsPorCliente = new Map<string, any[]>()
     for (const item of itemsCombinados) {
-      const clienteRuc = String(item.clienteRuc ?? '').trim()
-      const itemsCliente = itemsPorCliente.get(clienteRuc) ?? []
+      const clienteIdentificacion = String(item.clienteIdentificacion ?? '').trim()
+      const itemsCliente = itemsPorCliente.get(clienteIdentificacion) ?? []
       itemsCliente.push(item)
-      itemsPorCliente.set(clienteRuc, itemsCliente)
+      itemsPorCliente.set(clienteIdentificacion, itemsCliente)
     }
 
     const ahora = new Date().toISOString()
-    for (const [clienteRuc, itemsCliente] of itemsPorCliente) {
+    for (const [clienteIdentificacion, itemsCliente] of itemsPorCliente) {
       const { error } = await admin.from('borradores_analisis').upsert(
         {
           usuario_id: usuario.id,
-          cliente_identificacion: clienteRuc,
+          cliente_identificacion: clienteIdentificacion,
           datos: { items: itemsCliente },
           updated_at: ahora,
         },
@@ -93,13 +97,13 @@ Deno.serve(async (req) => {
     const clavesClientes = new Set(itemsPorCliente.keys())
     const clavesObsoletas = (borradoresActuales ?? [])
       .map((borrador: any) => String(borrador.cliente_identificacion ?? '').trim())
-      .filter((clienteRuc: string) => !clavesClientes.has(clienteRuc))
-    for (const clienteRuc of new Set(clavesObsoletas)) {
+      .filter((clienteIdentificacion: string) => !clavesClientes.has(clienteIdentificacion))
+    for (const clienteIdentificacion of new Set(clavesObsoletas)) {
       const { error } = await admin
         .from('borradores_analisis')
         .delete()
         .eq('usuario_id', usuario.id)
-        .eq('cliente_identificacion', clienteRuc)
+        .eq('cliente_identificacion', clienteIdentificacion)
       if (error) throw error
     }
 

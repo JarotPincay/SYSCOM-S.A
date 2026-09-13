@@ -55,7 +55,7 @@ async function extraerComprobantesDeTabla() {
 
   const resultados = [];
   for (const item of items) {
-    const { xmlString, motivoFallo, clienteRuc } = await descargarXmlFila(item.linkXml);
+    const { xmlString, motivoFallo, clienteIdentificacion } = await descargarXmlFila(item.linkXml);
     resultados.push({
       claveAcceso: item.claveAcceso,
       ruc: item.ruc,
@@ -63,7 +63,7 @@ async function extraerComprobantesDeTabla() {
       fecha: item.fecha,
       xmlString,
       motivoFallo,
-      clienteRuc
+      clienteIdentificacion
     });
     await new Promise(r => setTimeout(r, 400)); // pausa breve entre descargas
   }

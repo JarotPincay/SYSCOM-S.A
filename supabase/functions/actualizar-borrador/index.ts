@@ -35,13 +35,13 @@ Deno.serve(async (req) => {
     }
 
     if (accion === 'actualizar') {
-      const clienteRuc = String(
-        datos?.clienteRuc ?? datos?.items?.[0]?.clienteRuc ?? ''
+      const clienteIdentificacion = String(
+        datos?.clienteIdentificacion ?? datos?.items?.[0]?.clienteIdentificacion ?? ''
       ).trim()
       const { error } = await admin.from('borradores_analisis').upsert(
         {
           usuario_id: usuario.id,
-          cliente_identificacion: clienteRuc,
+          cliente_identificacion: clienteIdentificacion,
           datos,
           updated_at: new Date().toISOString(),
         },
