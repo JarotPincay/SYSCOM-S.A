@@ -38,14 +38,16 @@ Deno.serve(async (req) => {
     const { lote } = await req.json()
     if (!Array.isArray(lote)) throw new Error("El payload debe incluir un arreglo 'lote'")
 
-    // Traer el borrador actual para acumular sin perder lo ya ingresado en esta sesión
-    const { data: borradorActual } = await admin
+    // Traer todos los borradores para acumular sin perder datos de otros clientes.
+    const { data: borradoresActuales, error: errorConsulta } = await admin
       .from('borradores_analisis')
-      .select('datos')
+      .select('cliente_identificacion, datos')
       .eq('usuario_id', usuario.id)
-      .maybeSingle()
+    if (errorConsulta) throw errorConsulta
 
-    const itemsPrevios: any[] = borradorActual?.datos?.items ?? []
+    const itemsPrevios: any[] = (borradoresActuales ?? []).flatMap(
+      (borrador: any) => borrador.datos?.items ?? []
+    )
 
     const itemsNuevos = lote.map((item: any) => ({
       claveAcceso: item.claveAcceso,
@@ -64,11 +66,42 @@ Deno.serve(async (req) => {
       ...itemsNuevos,
     ]
 
-    await admin.from('borradores_analisis').upsert({
-      usuario_id: usuario.id,
-      datos: { items: itemsCombinados },
-      updated_at: new Date().toISOString(),
-    })
+    const itemsPorCliente = new Map<string, any[]>()
+    for (const item of itemsCombinados) {
+      const clienteRuc = String(item.clienteRuc ?? '').trim()
+      const itemsCliente = itemsPorCliente.get(clienteRuc) ?? []
+      itemsCliente.push(item)
+      itemsPorCliente.set(clienteRuc, itemsCliente)
+    }
+
+    const ahora = new Date().toISOString()
+    for (const [clienteRuc, itemsCliente] of itemsPorCliente) {
+      const { error } = await admin.from('borradores_analisis').upsert(
+        {
+          usuario_id: usuario.id,
+          cliente_identificacion: clienteRuc,
+          datos: { items: itemsCliente },
+          updated_at: ahora,
+        },
+        { onConflict: 'usuario_id,cliente_identificacion' }
+      )
+      if (error) throw error
+    }
+
+    // Elimina filas antiguas que quedaron con otra clave después de agrupar
+    // borradores previamente almacenados bajo la clave vacía.
+    const clavesClientes = new Set(itemsPorCliente.keys())
+    const clavesObsoletas = (borradoresActuales ?? [])
+      .map((borrador: any) => String(borrador.cliente_identificacion ?? '').trim())
+      .filter((clienteRuc: string) => !clavesClientes.has(clienteRuc))
+    for (const clienteRuc of new Set(clavesObsoletas)) {
+      const { error } = await admin
+        .from('borradores_analisis')
+        .delete()
+        .eq('usuario_id', usuario.id)
+        .eq('cliente_identificacion', clienteRuc)
+      if (error) throw error
+    }
 
     await registrarLog(admin, {
       usuarioId: usuario.id,
