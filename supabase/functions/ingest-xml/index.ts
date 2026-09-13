@@ -37,11 +37,14 @@ Deno.serve(async (req) => {
 
     const { lote } = await req.json()
     if (!Array.isArray(lote)) throw new Error("El payload debe incluir un arreglo 'lote'")
+    const contribuyenteRucLote = String(
+      lote.find((item: any) => item.contribuyenteRuc)?.contribuyenteRuc ?? ''
+    ).trim() || null
 
-    // Traer todos los borradores para acumular sin perder datos de otros clientes.
+    // Traer todos los borradores para acumular sin perder datos de otros contribuyentes.
     const { data: borradoresActuales, error: errorConsulta } = await admin
       .from('borradores_analisis')
-      .select('cliente_identificacion, datos')
+      .select('cliente_identificacion, contribuyente_ruc, contribuyente_nombre, datos')
       .eq('usuario_id', usuario.id)
     if (errorConsulta) throw errorConsulta
 
@@ -50,6 +53,11 @@ Deno.serve(async (req) => {
         (borrador.datos?.items ?? []).map((item: any) => ({
           ...item,
           clienteIdentificacion: item.clienteIdentificacion ?? item.clienteRuc ?? borrador.cliente_identificacion ?? null,
+          contribuyenteRuc:
+            item.contribuyenteRuc ??
+            borrador.contribuyente_ruc ??
+            contribuyenteRucLote,
+          contribuyenteNombre: item.contribuyenteNombre ?? borrador.contribuyente_nombre ?? null,
         }))
     )
 
@@ -61,6 +69,8 @@ Deno.serve(async (req) => {
       xmlString: item.xmlString ?? null,
       motivoFallo: item.motivoFallo ?? null,
       clienteIdentificacion: item.clienteIdentificacion ?? item.clienteRuc ?? null,
+      contribuyenteRuc: item.contribuyenteRuc ?? contribuyenteRucLote,
+      contribuyenteNombre: item.contribuyenteNombre ?? null,
     }))
 
     // upsert por claveAcceso dentro del arreglo del borrador (sin duplicar filas)
@@ -70,24 +80,37 @@ Deno.serve(async (req) => {
       ...itemsNuevos,
     ]
 
-    const itemsPorCliente = new Map<string, any[]>()
+    const itemsPorCliente = new Map<string, { ruc: string; nombre: string | null; items: any[] }>()
     for (const item of itemsCombinados) {
-      const clienteIdentificacion = String(item.clienteIdentificacion ?? '').trim()
-      const itemsCliente = itemsPorCliente.get(clienteIdentificacion) ?? []
-      itemsCliente.push(item)
-      itemsPorCliente.set(clienteIdentificacion, itemsCliente)
+      const contribuyenteRuc = String(
+        item.contribuyenteRuc ?? item.clienteIdentificacion ?? ''
+      ).trim()
+      const actual = itemsPorCliente.get(contribuyenteRuc) ?? {
+        ruc: contribuyenteRuc,
+        nombre: null,
+        items: [],
+      }
+      actual.nombre = actual.nombre ?? item.contribuyenteNombre ?? null
+      actual.items.push(item)
+      itemsPorCliente.set(contribuyenteRuc, actual)
     }
 
     const ahora = new Date().toISOString()
-    for (const [clienteIdentificacion, itemsCliente] of itemsPorCliente) {
+    for (const [contribuyenteRuc, grupo] of itemsPorCliente) {
       const { error } = await admin.from('borradores_analisis').upsert(
         {
           usuario_id: usuario.id,
-          cliente_identificacion: clienteIdentificacion,
-          datos: { items: itemsCliente },
+          cliente_identificacion: contribuyenteRuc,
+          contribuyente_ruc: contribuyenteRuc,
+          contribuyente_nombre: grupo.nombre,
+          datos: {
+            contribuyenteRuc,
+            contribuyenteNombre: grupo.nombre,
+            items: grupo.items,
+          },
           updated_at: ahora,
         },
-        { onConflict: 'usuario_id,cliente_identificacion' }
+        { onConflict: 'usuario_id,contribuyente_ruc' }
       )
       if (error) throw error
     }
@@ -96,14 +119,16 @@ Deno.serve(async (req) => {
     // borradores previamente almacenados bajo la clave vacía.
     const clavesClientes = new Set(itemsPorCliente.keys())
     const clavesObsoletas = (borradoresActuales ?? [])
-      .map((borrador: any) => String(borrador.cliente_identificacion ?? '').trim())
+      .map((borrador: any) => String(
+        borrador.contribuyente_ruc ?? borrador.cliente_identificacion ?? ''
+      ).trim())
       .filter((clienteIdentificacion: string) => !clavesClientes.has(clienteIdentificacion))
-    for (const clienteIdentificacion of new Set(clavesObsoletas)) {
+    for (const contribuyenteRuc of new Set(clavesObsoletas)) {
       const { error } = await admin
         .from('borradores_analisis')
         .delete()
         .eq('usuario_id', usuario.id)
-        .eq('cliente_identificacion', clienteIdentificacion)
+        .eq('contribuyente_ruc', contribuyenteRuc)
       if (error) throw error
     }
 

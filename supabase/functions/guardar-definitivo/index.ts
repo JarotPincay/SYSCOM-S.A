@@ -55,7 +55,7 @@ Deno.serve(async (req) => {
 
     const { data: borradores, error: errorConsulta } = await admin
       .from('borradores_analisis')
-      .select('cliente_identificacion, datos')
+      .select('cliente_identificacion, contribuyente_ruc, contribuyente_nombre, datos')
       .eq('usuario_id', usuario.id)
     if (errorConsulta) throw errorConsulta
 
@@ -68,6 +68,15 @@ Deno.serve(async (req) => {
             item.clienteRuc ??
             borrador.cliente_identificacion ??
             '',
+          contribuyenteRuc:
+            item.contribuyenteRuc ??
+            borrador.contribuyente_ruc ??
+            borrador.cliente_identificacion ??
+            '',
+          contribuyenteNombre:
+            item.contribuyenteNombre ??
+            borrador.contribuyente_nombre ??
+            null,
         }))
     )
     if (items.length === 0) {
@@ -82,6 +91,10 @@ Deno.serve(async (req) => {
       nombre_guardado: String(nombre).trim(),
       clave_acceso: item.claveAcceso,
       cliente_identificacion: String(item.clienteIdentificacion ?? '').trim(),
+      contribuyente_ruc: String(item.contribuyenteRuc ?? '').trim(),
+      contribuyente_nombre: item.contribuyenteNombre
+        ? String(item.contribuyenteNombre).trim()
+        : null,
       ruc_emisor: item.ruc,
       razon_social: item.razonSocial,
       fecha_emision: convertirFechaSQL(item.fecha),
@@ -93,7 +106,7 @@ Deno.serve(async (req) => {
 
     const { data: guardadas, error } = await admin
       .from('facturas_sri')
-      .upsert(registros, { onConflict: 'usuario_id,cliente_identificacion,clave_acceso' })
+      .upsert(registros, { onConflict: 'usuario_id,clave_acceso' })
       .select('id')
 
     if (error) throw error

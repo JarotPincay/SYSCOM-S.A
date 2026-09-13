@@ -49,8 +49,13 @@ document.getElementById('extractBtn').addEventListener('click', async () => {
   let [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
 
   if (tab.url && tab.url.includes('srienlinea.sri.gob.ec')) {
-    statusDiv.innerText = 'Inyectando raspador...';
-    chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
+    statusDiv.innerText = 'Iniciando extracción...';
+    try {
+      await chrome.tabs.sendMessage(tab.id, { accion: 'INICIAR_EXTRACCION' });
+    } catch {
+      statusDiv.innerText = 'No se pudo conectar con la página. Recárgala e inténtalo nuevamente.';
+      statusDiv.style.color = '#ff4d4f';
+    }
   } else {
     statusDiv.innerText = 'Error: Debes estar en srienlinea.sri.gob.ec';
     statusDiv.style.color = '#ff4d4f';

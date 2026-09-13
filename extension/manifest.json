@@ -35,7 +35,7 @@
   },
   {
     "matches": ["*://srienlinea.sri.gob.ec/*"],
-    "js": ["puente.js"],
+    "js": ["puente.js", "content.js"],
     "run_at": "document_start"
   }
 ]

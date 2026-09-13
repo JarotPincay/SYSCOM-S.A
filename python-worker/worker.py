@@ -73,13 +73,15 @@ def procesar_una(factura: dict) -> None:
 
         supabase.table('facturas_totales').upsert({
             'factura_id': factura_id,
-            'subtotal_0': resultado['subtotal_0'],
-            'subtotal_iva': resultado['subtotal_iva'],
-            'valor_iva': resultado['valor_iva'],
             'retencion_renta': resultado['retencion_renta'],
             'retencion_iva': resultado['retencion_iva'],
             'importe_total': resultado['importe_total'] or 0,
         }).execute()
+
+        supabase.table('facturas_impuestos').delete().eq('factura_id', factura_id).execute()
+        if resultado['impuestos']:
+            filas_impuestos = [{**impuesto, 'factura_id': factura_id} for impuesto in resultado['impuestos']]
+            supabase.table('facturas_impuestos').insert(filas_impuestos).execute()
 
         if resultado['productos']:
             supabase.table('facturas_detalle').delete().eq('factura_id', factura_id).execute()

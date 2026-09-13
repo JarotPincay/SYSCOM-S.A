@@ -29,7 +29,7 @@ def buscar_todos(nodo: Any, tag: str) -> List[Any]:
         for clave, valor in nodo.items():
             clave_limpia = clave.split(':')[-1]  # ignora prefijos de namespace, ej. "ec:importeTotal"
             if clave_limpia == tag:
-                encontrados.append(valor)
+                encontrados.extend(valor if isinstance(valor, list) else [valor])
             encontrados.extend(buscar_todos(valor, tag))
     elif isinstance(nodo, list):
         for item in nodo:
@@ -53,6 +53,26 @@ def _a_decimal(valor) -> Optional[float]:
         return None
 
 
+def _tarifa_impuesto(bloque: Any) -> float:
+    """Obtiene la tarifa publicada por el SRI y usa el código como respaldo."""
+    tarifa = _a_decimal(buscar_uno(bloque, 'tarifa'))
+    if tarifa is not None:
+        return tarifa
+
+    codigo = str(buscar_uno(bloque, 'codigoPorcentaje') or '').strip()
+    tarifas_por_codigo = {
+        '0': 0.0,
+        '2': 12.0,
+        '3': 14.0,
+        '4': 15.0,
+        '5': 5.0,
+        '6': 0.0,
+        '7': 0.0,
+        '8': 0.0,
+    }
+    return tarifas_por_codigo.get(codigo, 0.0)
+
+
 def es_retencion(xml_json: dict) -> bool:
     return buscar_uno(xml_json, 'comprobanteRetencion') is not None
 
@@ -69,12 +89,17 @@ def analizar_factura(xml_json: dict) -> dict:
     subtotal_0 = 0.0
     subtotal_iva = 0.0
     valor_iva = 0.0
+    impuestos_por_tarifa = {}
 
     bloques_impuesto = buscar_todos(xml_json, 'totalImpuesto')
     for bloque in bloques_impuesto:
         base = _a_decimal(buscar_uno(bloque, 'baseImponible')) or 0.0
         val = _a_decimal(buscar_uno(bloque, 'valor')) or 0.0
-        if val > 0:
+        tarifa = _tarifa_impuesto(bloque)
+        acumulado = impuestos_por_tarifa.setdefault(tarifa, {'base_imponible': 0.0, 'valor': 0.0})
+        acumulado['base_imponible'] += base
+        acumulado['valor'] += val
+        if tarifa > 0:
             subtotal_iva += base
             valor_iva += val
         else:
@@ -101,6 +126,14 @@ def analizar_factura(xml_json: dict) -> dict:
         'valor_iva': round(valor_iva, 2),
         'retencion_renta': 0.0,
         'retencion_iva': 0.0,
+        'impuestos': [
+            {
+                'tarifa': tarifa,
+                'base_imponible': round(valores['base_imponible'], 2),
+                'valor': round(valores['valor'], 2),
+            }
+            for tarifa, valores in sorted(impuestos_por_tarifa.items())
+        ],
         'productos': productos,
         'errores': errores,
     }
@@ -130,6 +163,7 @@ def analizar_retencion(xml_json: dict) -> dict:
         'valor_iva': 0.0,
         'retencion_renta': round(retencion_renta, 2),
         'retencion_iva': round(retencion_iva, 2),
+        'impuestos': [],
         'productos': [],
         'errores': errores,
     }
