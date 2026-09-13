@@ -90,13 +90,33 @@ Deno.serve(async (req) => {
       })
     }
 
+    const rucs = [...new Set(
+      items
+        .map((item) => String(item.contribuyenteRuc ?? '').trim())
+        .filter((ruc) => /^\d{13}$/.test(ruc))
+    )]
+    const contribuyentesPorRuc = new Map<string, string>()
+    if (rucs.length > 0) {
+      const { data: contribuyentes, error: errorContribuyentes } = await admin
+        .from('contribuyentes')
+        .select('id, ruc')
+        .eq('usuario_id', usuario.id)
+        .in('ruc', rucs)
+      if (errorContribuyentes) throw errorContribuyentes
+      for (const contribuyente of contribuyentes ?? []) {
+        contribuyentesPorRuc.set(String(contribuyente.ruc), contribuyente.id)
+      }
+    }
+
     const registros = items.map((item) => ({
       usuario_id: usuario.id,
       nombre_guardado: String(nombre).trim(),
       clave_acceso: item.claveAcceso,
       cliente_identificacion: String(item.clienteIdentificacion ?? '').trim(),
       contribuyente_ruc: String(item.contribuyenteRuc ?? '').trim(),
-      contribuyente_id: item.contribuyenteId,
+      contribuyente_id: item.contribuyenteId
+        ?? contribuyentesPorRuc.get(String(item.contribuyenteRuc ?? '').trim())
+        ?? null,
       contribuyente_nombre: item.contribuyenteNombre
         ? String(item.contribuyenteNombre).trim()
         : null,
