@@ -4,9 +4,9 @@
 
 ```
 Extensión Chrome (login + extracción)
-        │  SOAP al SRI
+        │  XML autorizado desde el portal SRI
         ▼
-Edge Function: ingest-xml        → acumula en borradores_analisis (1 fila/usuario)
+Edge Function: ingest-xml        → acumula en borradores_analisis (1 fila por usuario e identificación)
         │
         │  usuario revisa y presiona "Guardar" con un nombre
         ▼
@@ -26,6 +26,10 @@ Piezas de control de acceso:
 - `perfiles.es_superadmin` — define quién puede administrar suscripciones.
 - `suscripciones` — define si un usuario puede escribir en `facturas_sri` (RLS).
 - `logs_actividad` — auditoría de guardados y de cambios de suscripción.
+
+La identificación del cliente se almacena como `cliente_identificacion`, porque
+puede ser una cédula de 10 dígitos o un RUC de 13 dígitos. En facturas se toma
+`identificacionComprador`; en retenciones, `identificacionSujetoRetenido`.
 
 ## Orden de despliegue
 
@@ -95,8 +99,9 @@ y las procesa.
 ## Prueba de extremo a extremo
 
 1. Extrae unos pocos comprobantes desde el portal del SRI (con la extensión).
-2. Verifica en Supabase que `borradores_analisis` tiene una fila con tu
-   `usuario_id` y varios `items` en `datos`.
+2. Verifica en Supabase que `borradores_analisis` tiene una fila por
+   `cliente_identificacion`, con varios `items` en `datos`, y que la columna
+   coincide con `datos->'items'->0->>'clienteIdentificacion'`.
 3. Desde tu frontend (o con `curl`/Postman usando tu JWT), llama a
    `guardar-definitivo` con un `nombre`:
    ```bash

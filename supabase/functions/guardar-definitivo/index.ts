@@ -63,7 +63,11 @@ Deno.serve(async (req) => {
       (borrador: any) =>
         (borrador.datos?.items ?? []).map((item: any) => ({
           ...item,
-          clienteRuc: item.clienteRuc ?? borrador.cliente_identificacion ?? '',
+          clienteIdentificacion:
+            item.clienteIdentificacion ??
+            item.clienteRuc ??
+            borrador.cliente_identificacion ??
+            '',
         }))
     )
     if (items.length === 0) {
@@ -77,7 +81,7 @@ Deno.serve(async (req) => {
       usuario_id: usuario.id,
       nombre_guardado: String(nombre).trim(),
       clave_acceso: item.claveAcceso,
-      cliente_identificacion: String(item.clienteRuc ?? '').trim(),
+      cliente_identificacion: String(item.clienteIdentificacion ?? '').trim(),
       ruc_emisor: item.ruc,
       razon_social: item.razonSocial,
       fecha_emision: convertirFechaSQL(item.fecha),

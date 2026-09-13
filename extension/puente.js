@@ -1,7 +1,7 @@
 console.log('SYSCONSA: puente.js activo, escuchando submits interceptados');
 
 
-function detectarClienteRuc(xmlTexto) {
+function detectarClienteIdentificacion(xmlTexto) {
   // FACTURA: el cliente es el comprador
   const compradorMatch = xmlTexto.match(/<identificacionComprador>([\s\S]*?)<\/identificacionComprador>/);
   if (compradorMatch) return compradorMatch[1].trim();
@@ -44,7 +44,7 @@ window.addEventListener('message', async (e) => {
           tipo: 'SYSCONSA_XML_LISTO',
           xmlString: xmlFactura,
           motivoFallo: xmlFactura ? null : 'SIN_COMPROBANTE_EN_RESPUESTA',
-          clienteRuc: xmlFactura ? detectarClienteRuc(xmlFactura) : null
+          clienteIdentificacion: xmlFactura ? detectarClienteIdentificacion(xmlFactura) : null
         }, '*');
       } else {
         window.postMessage({ tipo: 'SYSCONSA_XML_LISTO', xmlString: null, motivoFallo: 'NO_AUTORIZADO' }, '*');
