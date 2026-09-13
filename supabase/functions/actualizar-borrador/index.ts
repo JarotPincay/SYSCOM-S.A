@@ -20,7 +20,8 @@ Deno.serve(async (req) => {
     const { accion, datos } = await req.json()
 
     if (accion === 'limpiar') {
-      await admin.from('borradores_analisis').delete().eq('usuario_id', usuario.id)
+      const { error } = await admin.from('borradores_analisis').delete().eq('usuario_id', usuario.id)
+      if (error) throw error
       await registrarLog(admin, {
         usuarioId: usuario.id,
         rolActor: 'usuario',
@@ -34,11 +35,19 @@ Deno.serve(async (req) => {
     }
 
     if (accion === 'actualizar') {
-      await admin.from('borradores_analisis').upsert({
-        usuario_id: usuario.id,
-        datos,
-        updated_at: new Date().toISOString(),
-      })
+      const clienteRuc = String(
+        datos?.clienteRuc ?? datos?.items?.[0]?.clienteRuc ?? ''
+      ).trim()
+      const { error } = await admin.from('borradores_analisis').upsert(
+        {
+          usuario_id: usuario.id,
+          cliente_identificacion: clienteRuc,
+          datos,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'usuario_id,cliente_identificacion' }
+      )
+      if (error) throw error
       return new Response(JSON.stringify({ success: true }), {
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
         status: 200,

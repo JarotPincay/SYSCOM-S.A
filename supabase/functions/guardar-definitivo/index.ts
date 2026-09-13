@@ -53,13 +53,19 @@ Deno.serve(async (req) => {
       })
     }
 
-    const { data: borrador } = await admin
+    const { data: borradores, error: errorConsulta } = await admin
       .from('borradores_analisis')
-      .select('datos')
+      .select('cliente_identificacion, datos')
       .eq('usuario_id', usuario.id)
-      .maybeSingle()
+    if (errorConsulta) throw errorConsulta
 
-    const items: any[] = borrador?.datos?.items ?? []
+    const items: any[] = (borradores ?? []).flatMap(
+      (borrador: any) =>
+        (borrador.datos?.items ?? []).map((item: any) => ({
+          ...item,
+          clienteRuc: item.clienteRuc ?? borrador.cliente_identificacion ?? '',
+        }))
+    )
     if (items.length === 0) {
       return new Response(JSON.stringify({ error: 'No hay datos en el borrador para guardar' }), {
         status: 400,
@@ -71,6 +77,7 @@ Deno.serve(async (req) => {
       usuario_id: usuario.id,
       nombre_guardado: String(nombre).trim(),
       clave_acceso: item.claveAcceso,
+      cliente_identificacion: String(item.clienteRuc ?? '').trim(),
       ruc_emisor: item.ruc,
       razon_social: item.razonSocial,
       fecha_emision: convertirFechaSQL(item.fecha),
@@ -82,12 +89,16 @@ Deno.serve(async (req) => {
 
     const { data: guardadas, error } = await admin
       .from('facturas_sri')
-      .upsert(registros, { onConflict: 'usuario_id,clave_acceso' })
+      .upsert(registros, { onConflict: 'usuario_id,cliente_identificacion,clave_acceso' })
       .select('id')
 
     if (error) throw error
 
-    await admin.from('borradores_analisis').delete().eq('usuario_id', usuario.id)
+    const { error: errorBorrado } = await admin
+      .from('borradores_analisis')
+      .delete()
+      .eq('usuario_id', usuario.id)
+    if (errorBorrado) throw errorBorrado
 
     await registrarLog(admin, {
       usuarioId: usuario.id,
