@@ -44,7 +44,7 @@ Deno.serve(async (req) => {
     // Traer todos los borradores para acumular sin perder datos de otros contribuyentes.
     const { data: borradoresActuales, error: errorConsulta } = await admin
       .from('borradores_analisis')
-      .select('cliente_identificacion, contribuyente_ruc, contribuyente_nombre, datos')
+      .select('cliente_identificacion, contribuyente_id, contribuyente_ruc, contribuyente_nombre, datos')
       .eq('usuario_id', usuario.id)
     if (errorConsulta) throw errorConsulta
 
@@ -58,6 +58,8 @@ Deno.serve(async (req) => {
             borrador.contribuyente_ruc ??
             contribuyenteRucLote,
           contribuyenteNombre: item.contribuyenteNombre ?? borrador.contribuyente_nombre ?? null,
+          contribuyenteId: item.contribuyenteId ?? borrador.contribuyente_id ?? null,
+          datosContribuyente: item.datosContribuyente ?? borrador.datos?.contribuyente ?? null,
         }))
     )
 
@@ -71,6 +73,8 @@ Deno.serve(async (req) => {
       clienteIdentificacion: item.clienteIdentificacion ?? item.clienteRuc ?? null,
       contribuyenteRuc: item.contribuyenteRuc ?? contribuyenteRucLote,
       contribuyenteNombre: item.contribuyenteNombre ?? null,
+      datosContribuyente: item.datosContribuyente ?? null,
+      contribuyenteId: item.contribuyenteId ?? null,
     }))
 
     // upsert por claveAcceso dentro del arreglo del borrador (sin duplicar filas)
@@ -97,15 +101,47 @@ Deno.serve(async (req) => {
 
     const ahora = new Date().toISOString()
     for (const [contribuyenteRuc, grupo] of itemsPorCliente) {
+      const datosOficiales = grupo.items.find((item: any) => item.datosContribuyente)?.datosContribuyente ?? {}
+      const { data: contribuyente, error: errorContribuyente } = await admin
+        .from('contribuyentes')
+        .upsert({
+          usuario_id: usuario.id,
+          ruc: contribuyenteRuc,
+          razon_social: datosOficiales.razonSocial ?? grupo.nombre,
+          estado: datosOficiales.estado ?? null,
+          actividad_principal: datosOficiales.actividadPrincipal ?? null,
+          tipo_contribuyente: datosOficiales.tipoContribuyente ?? null,
+          regimen: datosOficiales.regimen ?? null,
+          categoria: datosOficiales.categoria ?? null,
+          obligado_contabilidad: datosOficiales.obligadoContabilidad ?? null,
+          agente_retencion: datosOficiales.agenteRetencion ?? null,
+          contribuyente_especial: datosOficiales.contribuyenteEspecial ?? null,
+          fecha_inicio_actividades: datosOficiales.fechaInicioActividades ?? null,
+          fecha_actualizacion: datosOficiales.fechaActualizacion ?? null,
+          fecha_cese_actividades: datosOficiales.fechaCeseActividades ?? null,
+          fecha_reinicio_actividades: datosOficiales.fechaReinicioActividades ?? null,
+          datos_oficiales: datosOficiales.datosOficiales ?? datosOficiales,
+          actualizado_en: ahora,
+        }, { onConflict: 'usuario_id,ruc' })
+        .select('id')
+        .single()
+      if (errorContribuyente) throw errorContribuyente
+
+      grupo.items.forEach((item: any) => {
+        item.contribuyenteId = contribuyente.id
+      })
+
       const { error } = await admin.from('borradores_analisis').upsert(
         {
           usuario_id: usuario.id,
           cliente_identificacion: contribuyenteRuc,
+          contribuyente_id: contribuyente.id,
           contribuyente_ruc: contribuyenteRuc,
           contribuyente_nombre: grupo.nombre,
           datos: {
             contribuyenteRuc,
             contribuyenteNombre: grupo.nombre,
+            contribuyente: datosOficiales,
             items: grupo.items,
           },
           updated_at: ahora,

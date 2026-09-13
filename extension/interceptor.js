@@ -3,6 +3,7 @@
   window.__SYSCONSA_INTERCEPTOR_INSTALADO__ = true;
 
   const submitOriginal = HTMLFormElement.prototype.submit;
+  const requestSubmitOriginal = HTMLFormElement.prototype.requestSubmit;
   let extraccionActiva = false;
 
   window.addEventListener('message', (event) => {
@@ -12,7 +13,7 @@
     }
   });
 
-  HTMLFormElement.prototype.submit = function () {
+  function interceptarEnvioFormulario() {
     // Durante una extracción, el clic del XML puede usar un formulario con un
     // id variable del SRI. Fuera de este modo, todo envío sigue siendo normal.
     if (!extraccionActiva) {
@@ -31,5 +32,15 @@
     }, '*');
 
     return false;
-  };
+  }
+
+  HTMLFormElement.prototype.submit = interceptarEnvioFormulario;
+  if (requestSubmitOriginal) {
+    HTMLFormElement.prototype.requestSubmit = function () {
+      if (!extraccionActiva) {
+        return requestSubmitOriginal.apply(this, arguments);
+      }
+      return interceptarEnvioFormulario.apply(this, arguments);
+    };
+  }
 })();

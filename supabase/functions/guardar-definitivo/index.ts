@@ -55,7 +55,7 @@ Deno.serve(async (req) => {
 
     const { data: borradores, error: errorConsulta } = await admin
       .from('borradores_analisis')
-      .select('cliente_identificacion, contribuyente_ruc, contribuyente_nombre, datos')
+      .select('cliente_identificacion, contribuyente_id, contribuyente_ruc, contribuyente_nombre, datos')
       .eq('usuario_id', usuario.id)
     if (errorConsulta) throw errorConsulta
 
@@ -77,6 +77,10 @@ Deno.serve(async (req) => {
             item.contribuyenteNombre ??
             borrador.contribuyente_nombre ??
             null,
+          contribuyenteId:
+            item.contribuyenteId ??
+            borrador.contribuyente_id ??
+            null,
         }))
     )
     if (items.length === 0) {
@@ -92,6 +96,7 @@ Deno.serve(async (req) => {
       clave_acceso: item.claveAcceso,
       cliente_identificacion: String(item.clienteIdentificacion ?? '').trim(),
       contribuyente_ruc: String(item.contribuyenteRuc ?? '').trim(),
+      contribuyente_id: item.contribuyenteId,
       contribuyente_nombre: item.contribuyenteNombre
         ? String(item.contribuyenteNombre).trim()
         : null,

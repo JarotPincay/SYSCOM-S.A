@@ -35,6 +35,25 @@
   }
 
   async function descargarXmlFila(elementoLink) {
+    const href = elementoLink.href;
+    if (href && !href.startsWith('javascript:')) {
+      const respuesta = await fetch(href, { credentials: 'same-origin' });
+      const texto = await respuesta.text();
+      const comprobante = texto.match(/<comprobante>([\s\S]*?)<\/comprobante>/)?.[1]
+        ?.replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'")
+        .replace(/&amp;/g, '&');
+      const xmlString = comprobante || (texto.trim().startsWith('<?xml') ? texto : null);
+      if (xmlString) {
+        const clienteIdentificacion = xmlString.match(
+          /<identificacion(?:Comprador|SujetoRetenido)>([\s\S]*?)<\/identificacion(?:Comprador|SujetoRetenido)>/
+        )?.[1]?.trim() ?? null;
+        return { xmlString, motivoFallo: null, clienteIdentificacion };
+      }
+    }
+
     const promesa = esperarRespuestaXml();
     elementoLink.click();
     return promesa;
@@ -42,8 +61,14 @@
 
   function obtenerClienteIdentificacion() {
     const texto = document.body?.innerText ?? '';
-    const coincidencia = texto.match(/\bRUC\s*:\s*(\d{13})\b/i);
-    return coincidencia?.[1] ?? null;
+    const coincidencia = texto.match(/\bRUC\s*:?\s*(\d{13})\b/i)
+      ?? texto.match(/\b(\d{13})\b/);
+    if (coincidencia?.[1]) return coincidencia[1];
+
+    const entrada = [...document.querySelectorAll('input')].find((input) =>
+      /ruc|identificacion|identificación/i.test(`${input.id} ${input.name} ${input.placeholder}`)
+    );
+    return entrada?.value?.match(/\b\d{13}\b/)?.[0] ?? null;
   }
 
   function obtenerContribuyente() {
@@ -51,6 +76,48 @@
     const ruc = obtenerClienteIdentificacion();
     const nombre = texto.match(/\b(?:Nombre|Raz[oó]n social)\s*:\s*([^\n\r]+)/i)?.[1]?.trim() ?? null;
     return { ruc, nombre };
+  }
+
+  async function consultarContribuyenteOficial(contribuyente) {
+    if (!contribuyente.ruc) {
+      throw new Error('No se encontró el RUC del contribuyente en la página del SRI.');
+    }
+    const url = new URL(
+      'https://srienlinea.sri.gob.ec/sri-catastro-sujeto-servicio-internet/rest/ConsolidadoContribuyente/obtenerPorNumerosRuc'
+    );
+    url.searchParams.set('ruc', contribuyente.ruc);
+    const respuesta = await fetch(url, {
+      method: 'GET',
+      credentials: 'include',
+      headers: { Accept: 'application/json' }
+    });
+    if (!respuesta.ok) {
+      throw new Error(`La consulta oficial del RUC respondió ${respuesta.status}.`);
+    }
+    const datos = await respuesta.json();
+    const oficial = Array.isArray(datos) ? datos[0] : datos;
+    if (!oficial?.numeroRuc) {
+      throw new Error('El SRI no devolvió datos para el RUC consultado.');
+    }
+    return {
+      ruc: oficial.numeroRuc,
+      razonSocial: oficial.razonSocial ?? null,
+      estado: oficial.estadoContribuyenteRuc ?? null,
+      actividadPrincipal: oficial.actividadEconomicaPrincipal ?? null,
+      tipoContribuyente: oficial.tipoContribuyente ?? null,
+      regimen: oficial.regimen ?? null,
+      categoria: oficial.categoria ?? null,
+      obligadoContabilidad: oficial.obligadoLlevarContabilidad ?? null,
+      agenteRetencion: oficial.agenteRetencion ?? null,
+      contribuyenteEspecial: oficial.contribuyenteEspecial ?? null,
+      contribuyenteFantasma: oficial.contribuyenteFantasma ?? null,
+      transaccionesInexistente: oficial.transaccionesInexistente ?? null,
+      fechaInicioActividades: oficial.informacionFechasContribuyente?.fechaInicioActividades ?? null,
+      fechaActualizacion: oficial.informacionFechasContribuyente?.fechaActualizacion ?? null,
+      fechaCeseActividades: oficial.informacionFechasContribuyente?.fechaCese ?? null,
+      fechaReinicioActividades: oficial.informacionFechasContribuyente?.fechaReinicioActividades ?? null,
+      datosOficiales: oficial
+    };
   }
 
   async function extraerComprobantesDeTabla() {
@@ -64,6 +131,7 @@
       const filas = document.querySelectorAll('tbody.ui-datatable-data tr');
       const items = [];
       const contribuyente = obtenerContribuyente();
+      const datosOficiales = await consultarContribuyenteOficial(contribuyente);
 
       filas.forEach((fila) => {
         const columnas = fila.querySelectorAll('td');
@@ -103,7 +171,8 @@
             motivoFallo,
             clienteIdentificacion: clienteIdentificacion ?? contribuyente.ruc,
             contribuyenteRuc: contribuyente.ruc,
-            contribuyenteNombre: contribuyente.nombre
+            contribuyenteNombre: datosOficiales.razonSocial ?? contribuyente.nombre,
+            datosContribuyente: datosOficiales
           });
           await new Promise((resolve) => setTimeout(resolve, 400));
         }

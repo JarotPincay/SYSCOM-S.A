@@ -56,6 +56,7 @@ chrome.runtime.onMessage.addListener((mensaje, sender, sendResponse) => {
   }
 });
 
+
 // ---------- Autenticación contra Supabase Auth ----------
 async function iniciarSesion(email, password) {
   const res = await fetch(URL_LOGIN, {
