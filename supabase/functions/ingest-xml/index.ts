@@ -10,6 +10,45 @@ import {
   registrarLog,
 } from '../_shared/auth.ts'
 
+async function consultarDatosOficiales(ruc: string): Promise<Record<string, unknown> | null> {
+  if (!/^\d{13}$/.test(ruc)) return null
+
+  try {
+    const url = new URL(
+      'https://srienlinea.sri.gob.ec/sri-catastro-sujeto-servicio-internet/rest/ConsolidadoContribuyente/obtenerPorNumerosRuc'
+    )
+    url.searchParams.set('ruc', ruc)
+    const response = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(8000),
+    })
+    if (!response.ok) return null
+    const body = await response.json()
+    const oficial = Array.isArray(body) ? body[0] : body
+    if (!oficial?.numeroRuc) return null
+
+    return {
+      ...oficial,
+      ruc: oficial.numeroRuc,
+      razonSocial: oficial.razonSocial ?? null,
+      estado: oficial.estadoContribuyenteRuc ?? null,
+      actividadPrincipal: oficial.actividadEconomicaPrincipal ?? null,
+      tipoContribuyente: oficial.tipoContribuyente ?? null,
+      regimen: oficial.regimen ?? null,
+      categoria: oficial.categoria ?? null,
+      obligadoContabilidad: oficial.obligadoLlevarContabilidad ?? null,
+      agenteRetencion: oficial.agenteRetencion ?? null,
+      contribuyenteEspecial: oficial.contribuyenteEspecial ?? null,
+      fechaInicioActividades: oficial.informacionFechasContribuyente?.fechaInicioActividades?.slice(0, 10) ?? null,
+      fechaActualizacion: oficial.informacionFechasContribuyente?.fechaActualizacion?.slice(0, 10) ?? null,
+      fechaCeseActividades: oficial.informacionFechasContribuyente?.fechaCese?.slice(0, 10) || null,
+      fechaReinicioActividades: oficial.informacionFechasContribuyente?.fechaReinicioActividades?.slice(0, 10) || null,
+    }
+  } catch {
+    return null
+  }
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
 
@@ -101,7 +140,10 @@ Deno.serve(async (req) => {
 
     const ahora = new Date().toISOString()
     for (const [contribuyenteRuc, grupo] of itemsPorCliente) {
-      const datosOficiales = grupo.items.find((item: any) => item.datosContribuyente)?.datosContribuyente ?? {}
+      const datosEnviados = grupo.items.find((item: any) => item.datosContribuyente)?.datosContribuyente ?? null
+      const datosOficiales = datosEnviados && Object.keys(datosEnviados).length > 0
+        ? datosEnviados
+        : await consultarDatosOficiales(contribuyenteRuc) ?? {}
       const { data: contribuyente, error: errorContribuyente } = await admin
         .from('contribuyentes')
         .upsert({
