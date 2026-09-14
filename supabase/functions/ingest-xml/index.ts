@@ -39,13 +39,29 @@ async function consultarDatosOficiales(ruc: string): Promise<Record<string, unkn
       obligadoContabilidad: oficial.obligadoLlevarContabilidad ?? null,
       agenteRetencion: oficial.agenteRetencion ?? null,
       contribuyenteEspecial: oficial.contribuyenteEspecial ?? null,
-      fechaInicioActividades: oficial.informacionFechasContribuyente?.fechaInicioActividades?.slice(0, 10) ?? null,
-      fechaActualizacion: oficial.informacionFechasContribuyente?.fechaActualizacion?.slice(0, 10) ?? null,
-      fechaCeseActividades: oficial.informacionFechasContribuyente?.fechaCese?.slice(0, 10) || null,
-      fechaReinicioActividades: oficial.informacionFechasContribuyente?.fechaReinicioActividades?.slice(0, 10) || null,
+      fechaInicioActividades: fechaSRI(oficial.informacionFechasContribuyente?.fechaInicioActividades),
+      fechaActualizacion: fechaSRI(oficial.informacionFechasContribuyente?.fechaActualizacion),
+      fechaCeseActividades: fechaSRI(oficial.informacionFechasContribuyente?.fechaCese),
+      fechaReinicioActividades: fechaSRI(oficial.informacionFechasContribuyente?.fechaReinicioActividades),
     }
   } catch {
     return null
+  }
+}
+
+function fechaSRI(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.trim()) return null
+  const fecha = value.slice(0, 10)
+  return /^\d{4}-\d{2}-\d{2}$/.test(fecha) ? fecha : null
+}
+
+function describirError(error: unknown): string {
+  if (error instanceof Error) return error.message
+  if (typeof error === 'string') return error
+  try {
+    return JSON.stringify(error)
+  } catch {
+    return String(error)
   }
 }
 
@@ -223,7 +239,7 @@ Deno.serve(async (req) => {
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' }, status: 200 }
     )
   } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error)
+    const msg = describirError(error)
     return new Response(JSON.stringify({ error: msg }), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       status: 400,
