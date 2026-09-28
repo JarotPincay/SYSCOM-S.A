@@ -1,0 +1,363 @@
+import logging
+import os
+import unittest
+from datetime import date
+from decimal import Decimal
+from uuid import UUID
+from urllib.parse import parse_qs
+from unittest.mock import patch
+
+import httpx
+from fastapi import HTTPException
+from fastapi.security import HTTPAuthorizationCredentials
+
+import service
+from service import ConsultationRequest, resolve_period
+from sri_client import InvoiceRecord, SRIInvoiceClient
+
+
+LOGIN_HTML = """
+<html><form><input type="hidden" name="javax.faces.ViewState" value="initial-state"></form></html>
+"""
+LOGIN_RESPONSE = """
+<partial-response>
+  <redirect url="/portal-facturadorsri-internet/pages/inicio.html"/>
+</partial-response>
+"""
+CONSULTATION_HTML = """
+<html><form><input type="hidden" name="javax.faces.ViewState" value="consultation-state"></form></html>
+"""
+TABLE_RESPONSE = """
+<partial-response><changes>
+  <update id="form:tabView:dataTableComprobantes"><![CDATA[
+    <table><thead><tr>
+      <th>Fecha</th><th>Tipo</th><th>Numero</th><th>Identificacion</th>
+      <th>Nombre</th><th>Clave</th><th>Total</th>
+    </tr></thead><tbody><tr>
+      <td>27/09/2026</td><td>FACTURA</td><td>001-001-000000001</td>
+      <td>1790000000001</td><td>Cliente S.A.</td><td>access-key</td><td>12.50</td>
+      <td><button name="form:tabView:dataTableComprobantes:0:j_idt64"
+        value="form:tabView:dataTableComprobantes:0:j_idt64">XML</button></td>
+    </tr></tbody></table>
+  ]]></update>
+  <update id="javax.faces.ViewState">search-state</update>
+</changes></partial-response>
+"""
+INVOICE_XML = """<?xml version="1.0"?><factura><importeTotal>12.50</importeTotal></factura>"""
+
+
+class PeriodTests(unittest.TestCase):
+    def test_current_month_ends_yesterday_in_ecuador(self):
+        request = ConsultationRequest(
+            username="user",
+            password="secret",
+            period="month",
+        )
+        self.assertEqual(
+            resolve_period(request, date(2026, 9, 27)),
+            (date(2026, 9, 1), date(2026, 9, 26)),
+        )
+
+    def test_previous_month_is_complete(self):
+        request = ConsultationRequest(
+            username="user",
+            password="secret",
+            period="month",
+            month=8,
+            year=2026,
+        )
+        self.assertEqual(
+            resolve_period(request, date(2026, 9, 27)),
+            (date(2026, 8, 1), date(2026, 8, 31)),
+        )
+
+    def test_current_semester_and_year_to_date_end_yesterday(self):
+        semester = ConsultationRequest(username="u", password="p", period="semester")
+        year_to_date = ConsultationRequest(username="u", password="p", period="year_to_date")
+        today = date(2026, 9, 27)
+        self.assertEqual(resolve_period(semester, today), (date(2026, 7, 1), date(2026, 9, 26)))
+        self.assertEqual(resolve_period(year_to_date, today), (date(2026, 1, 1), date(2026, 9, 26)))
+
+    def test_custom_range_rejects_today_and_future(self):
+        request = ConsultationRequest(
+            username="u",
+            password="p",
+            period="custom",
+            start_date=date(2026, 9, 1),
+            end_date=date(2026, 9, 27),
+        )
+        with self.assertRaises(ValueError):
+            resolve_period(request, date(2026, 9, 27))
+
+    def test_future_month_is_rejected(self):
+        request = ConsultationRequest(
+            username="u",
+            password="p",
+            period="month",
+            month=10,
+            year=2026,
+        )
+        with self.assertRaises(ValueError):
+            resolve_period(request, date(2026, 9, 27))
+
+
+class SupabaseAuthTests(unittest.IsolatedAsyncioTestCase):
+    async def test_access_token_is_validated_with_supabase_user_endpoint(self):
+        observed_headers = {}
+
+        class MockAuthClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                pass
+
+            async def get(self, _url, headers):
+                observed_headers.update(headers)
+                return httpx.Response(200, json={"id": "user-id"})
+
+        credentials = HTTPAuthorizationCredentials(
+            scheme="Bearer",
+            credentials="supabase-access-token",
+        )
+        with patch.dict(
+            os.environ,
+            {"SUPABASE_URL": "https://example.supabase.co", "SUPABASE_ANON_KEY": "public-key"},
+        ), patch.object(service.httpx, "AsyncClient", MockAuthClient):
+            result = await service.validate_supabase_token(credentials)
+
+        self.assertEqual(result, {"id": "user-id"})
+        self.assertEqual(observed_headers["apikey"], "public-key")
+        self.assertEqual(observed_headers["Authorization"], "Bearer supabase-access-token")
+
+    async def test_invalid_token_is_rejected_without_echoing_token(self):
+        class MockAuthClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                pass
+
+            async def get(self, _url, headers):
+                return httpx.Response(401, json={"message": "invalid"})
+
+        secret = "private-supabase-token"
+        credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=secret)
+        with patch.dict(
+            os.environ,
+            {"SUPABASE_URL": "https://example.supabase.co", "SUPABASE_ANON_KEY": "public-key"},
+        ), patch.object(service.httpx, "AsyncClient", MockAuthClient):
+            with self.assertRaises(HTTPException) as error:
+                await service.validate_supabase_token(credentials)
+
+        self.assertEqual(error.exception.status_code, 401)
+        self.assertNotIn(secret, str(error.exception.detail))
+
+
+class RequestValidationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_invalid_body_does_not_echo_credential_values(self):
+        secret = "never-echo-this-password"
+        service.app.dependency_overrides[service.validate_supabase_token] = lambda: {"id": "test-user"}
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=service.app),
+                base_url="http://testserver",
+            ) as client:
+                response = await client.post(
+                    "/api/sri/invoices/search",
+                    json={
+                        "username": "user",
+                        "password": [secret],
+                        "period": "not-a-period",
+                    },
+                )
+        finally:
+            service.app.dependency_overrides.pop(service.validate_supabase_token, None)
+        self.assertEqual(response.status_code, 422)
+        self.assertNotIn(secret, response.text)
+
+
+class ConsultationPersistenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_consultation_persists_xml_and_visible_totals_without_sri_secrets(self):
+        user_id = "00000000-0000-0000-0000-000000000011"
+        contributor_id = "00000000-0000-0000-0000-000000000012"
+        consultation_id = "00000000-0000-0000-0000-000000000013"
+        invoice_id = "00000000-0000-0000-0000-000000000014"
+        bodies: list[tuple[str, str, object]] = []
+        updates: list[tuple[str, object]] = []
+
+        class MockSupabaseClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                pass
+
+            async def request(self, method, url, *, params, json, headers):
+                resource = url.rsplit("/", 1)[-1]
+                bodies.append((method, resource, json))
+                if method == "GET" and resource == "contribuyentes":
+                    return httpx.Response(200, json=[{"id": contributor_id}])
+                if method == "POST" and resource == "consultas_facturador":
+                    return httpx.Response(201, json=[{"id": consultation_id}])
+                if method == "POST" and resource == "comprobantes_facturador":
+                    return httpx.Response(201, json=[{"id": invoice_id}])
+                if method == "PATCH" and resource == "consultas_facturador":
+                    updates.append((resource, json))
+                    return httpx.Response(204)
+                if method == "POST" and resource == "consultas_facturador_comprobantes":
+                    return httpx.Response(201)
+                self.fail(f"Unexpected Supabase call: {method} {resource}")
+
+            def fail(self, message):
+                raise AssertionError(message)
+
+        record = InvoiceRecord(
+            date="20/09/2026",
+            document_type="FACTURA",
+            number="001-001-000000001",
+            identification="1790000000001",
+            name="Customer",
+            access_key="sample-access-key",
+            total="12.50",
+            action_field="form:tabView:dataTableComprobantes:0:j_idt64",
+        )
+
+        class MockSRIClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                pass
+
+            async def login(self, _username, _password):
+                return None
+
+            async def search(self, _start, _end):
+                return [record]
+
+            async def download_xml(self, _record, _start, _end):
+                return INVOICE_XML
+
+        request = ConsultationRequest(
+            username="temporary-sri-user",
+            password="temporary-sri-password",
+            contribuyente_id=contributor_id,
+            period="month",
+            year=2026,
+            month=9,
+        )
+        credentials = HTTPAuthorizationCredentials(
+            scheme="Bearer",
+            credentials="temporary-supabase-token",
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "SUPABASE_URL": "https://example.supabase.co",
+                    "SUPABASE_ANON_KEY": "public-key",
+                },
+            ),
+            patch.object(service.httpx, "AsyncClient", MockSupabaseClient),
+            patch.object(service, "SRIInvoiceClient", MockSRIClient),
+            patch.object(service, "ecuador_today", return_value=date(2026, 9, 27)),
+        ):
+            result = await service.search_invoices(
+                request,
+                credentials,
+                {"id": user_id},
+            )
+
+        self.assertEqual(result.consulta_id, UUID(consultation_id))
+        self.assertEqual(result.sales_total, Decimal("12.50"))
+        self.assertEqual(result.monthly_totals, {"2026-09": Decimal("12.50")})
+        self.assertFalse(result.pagination_complete)
+        consultation_insert = next(body for method, resource, body in bodies if method == "POST" and resource == "consultas_facturador")
+        self.assertEqual(consultation_insert["estado"], "en_proceso")
+        invoice_insert = next(body for method, resource, body in bodies if method == "POST" and resource == "comprobantes_facturador")
+        self.assertEqual(invoice_insert["xml_original"], INVOICE_XML)
+        self.assertEqual(invoice_insert["valor_total"], "12.50")
+        self.assertEqual(updates[-1][1]["estado"], "parcial")
+        self.assertEqual(updates[-1][1]["comprobantes_count"], 1)
+        self.assertNotIn("temporary-sri-password", repr(bodies))
+        self.assertNotIn("temporary-sri-user", repr(bodies))
+
+
+class SRIClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_login_search_and_sequential_xml_download_protocol(self):
+        requests: list[httpx.Request] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if request.method == "GET":
+                if request.url.path.endswith("login.html"):
+                    return httpx.Response(200, text=LOGIN_HTML)
+                if request.url.path.endswith("inicio.html"):
+                    return httpx.Response(200, text="<html>Inicio</html>")
+                return httpx.Response(200, text=CONSULTATION_HTML)
+            body = parse_qs(request.content.decode())
+            if "loginForm:j_idt20" in body:
+                self.assertEqual(body["loginForm:nombreusuario"], ["private-user"])
+                self.assertEqual(body["loginForm:passwordInput"], ["private-password"])
+                self.assertEqual(body["javax.faces.ViewState"], ["initial-state"])
+                return httpx.Response(200, text=LOGIN_RESPONSE)
+            if "form:tabView:dataTableComprobantes:0:j_idt64" in body:
+                self.assertEqual(body["javax.faces.ViewState"], ["search-state"])
+                return httpx.Response(
+                    200,
+                    content=INVOICE_XML.encode(),
+                    headers={
+                        "Content-Type": "application/xml; charset=utf-8",
+                        "Content-Disposition": 'attachment; filename="invoice.xml"',
+                    },
+                )
+            self.assertEqual(body["form:tabView:j_idt34_input"], ["FACTURA"])
+            self.assertEqual(body["javax.faces.ViewState"], ["consultation-state"])
+            return httpx.Response(200, text=TABLE_RESPONSE)
+
+        secret_output = []
+        handler_logger = logging.getLogger("sri_client")
+        capture = logging.StreamHandler()
+        capture.setStream(_ListStream(secret_output))
+        handler_logger.addHandler(capture)
+        try:
+            async with SRIInvoiceClient(transport=httpx.MockTransport(handler)) as client:
+                await client.login("private-user", "private-password")
+                records = await client.search(date(2026, 9, 1), date(2026, 9, 26))
+                xml_text = await client.download_xml(
+                    records[0],
+                    date(2026, 9, 1),
+                    date(2026, 9, 26),
+                )
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0].number, "001-001-000000001")
+            self.assertIn("<factura>", xml_text)
+            self.assertEqual(len(requests), 6)
+            self.assertEqual(secret_output, [])
+        finally:
+            handler_logger.removeHandler(capture)
+
+
+class _ListStream:
+    def __init__(self, target: list[str]) -> None:
+        self.target = target
+
+    def write(self, value: str) -> None:
+        self.target.append(value)
+
+    def flush(self) -> None:
+        pass
+
+
+if __name__ == "__main__":
+    unittest.main()
