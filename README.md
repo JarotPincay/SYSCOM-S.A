@@ -93,8 +93,28 @@ y las procesa.
    descomprimida" apuntando a la carpeta `extension/`.
 3. Abre el popup, inicia sesión con el mismo usuario que activaste en el
    paso 1.
-4. Ve a `srienlinea.sri.gob.ec`, navega a la tabla de comprobantes, y
+4. Usa **Abrir panel Sysconsa** para abrir el frontend local en
+   `http://localhost:3000`. Si la web no tiene una sesión iniciada, ingresa
+   allí con tu cuenta; la extensión y la web mantienen sesiones separadas.
+5. Ve a `srienlinea.sri.gob.ec`, navega a la tabla de comprobantes, y
    presiona "Extraer comprobantes".
+
+El panel vuelve a consultar los comprobantes de Supabase cada 15 segundos
+mientras está visible y al recuperar el foco, para reflejar las extracciones
+recientes sin recargar manualmente. Los XML extraídos aparecen como borradores
+hasta que selecciones los que quieras procesar y uses **Guardar y analizar**.
+Eso los envía a `facturas_sri` como pendientes para el worker Python; al terminar,
+el panel muestra el desglose y el detalle del XML analizado. Los borradores no
+seleccionados permanecen guardados.
+
+Si se modifica la función de guardado, despliega su versión actualizada:
+
+```bash
+supabase functions deploy guardar-definitivo
+```
+
+El análisis requiere que `python-worker/worker.py` esté desplegado y ejecutándose
+contra el mismo proyecto Supabase.
 
 ## Prueba de extremo a extremo
 

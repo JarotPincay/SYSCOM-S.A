@@ -11,6 +11,8 @@
   input { width: 100%; box-sizing: border-box; padding: 8px; margin-bottom: 8px; border-radius: 6px; border: 1px solid #2a2f3a; background:#171a21; color:#e5e7eb; }
   button { width: 100%; padding: 9px; border: none; border-radius: 6px; background:#3ecf8e; color:#0f1115; font-weight:600; cursor:pointer; }
   button:disabled { opacity: .5; cursor: default; }
+  .panelBtn { margin-top: 8px; border: 1px solid #2a2f3a; background:#171a21; color:#e5e7eb; }
+  .panelBtn:hover { background:#222733; }
   #status { margin-top: 10px; font-size: 12px; min-height: 16px; }
   .oculto { display: none; }
   #sesionInfo { font-size: 12px; margin-bottom: 10px; color:#9ca3af; }
@@ -32,6 +34,7 @@
     <button id="logoutBtn">Cerrar sesión</button>
   </div>
 
+  <button id="openPanelBtn" class="panelBtn" type="button">Abrir panel Sysconsa</button>
   <div id="status"></div>
   <script src="popup.js"></script>
 </body>

@@ -45,17 +45,28 @@ Deno.serve(async (req) => {
       })
     }
 
-    const { nombre } = await req.json()
+    const { nombre, claves_acceso: clavesAccesoSolicitadas } = await req.json()
     if (!nombre || String(nombre).trim().length === 0) {
       return new Response(JSON.stringify({ error: 'El guardado requiere un nombre' }), {
         status: 400,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       })
     }
+    if (
+      !Array.isArray(clavesAccesoSolicitadas) ||
+      clavesAccesoSolicitadas.length === 0 ||
+      clavesAccesoSolicitadas.some((clave) => typeof clave !== 'string' || !/^\d{49}$/.test(clave))
+    ) {
+      return new Response(JSON.stringify({ error: 'Selecciona al menos un comprobante válido para analizar' }), {
+        status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      })
+    }
+    const clavesAcceso = [...new Set(clavesAccesoSolicitadas as string[])]
 
     const { data: borradores, error: errorConsulta } = await admin
       .from('borradores_analisis')
-      .select('cliente_identificacion, contribuyente_id, contribuyente_ruc, contribuyente_nombre, datos')
+      .select('cliente_ruc, cliente_identificacion, contribuyente_id, contribuyente_ruc, contribuyente_nombre, datos')
       .eq('usuario_id', usuario.id)
     if (errorConsulta) throw errorConsulta
 
@@ -83,15 +94,22 @@ Deno.serve(async (req) => {
             null,
         }))
     )
-    if (items.length === 0) {
-      return new Response(JSON.stringify({ error: 'No hay datos en el borrador para guardar' }), {
-        status: 400,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      })
+    const itemsSeleccionados = items.filter((item) => clavesAcceso.includes(String(item.claveAcceso ?? '')))
+    if (itemsSeleccionados.length !== clavesAcceso.length) {
+        return new Response(JSON.stringify({ error: 'Algunos comprobantes seleccionados ya no están en los borradores. Actualiza la lista e inténtalo de nuevo.' }), {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        })
+    }
+    if (itemsSeleccionados.some((item) => typeof item.xmlString !== 'string' || !item.xmlString.trim())) {
+        return new Response(JSON.stringify({ error: 'No se pueden enviar a análisis comprobantes sin XML descargado. Desmarca los que tengan error de extracción.' }), {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        })
     }
 
     const rucs = [...new Set(
-      items
+        itemsSeleccionados
         .map((item) => String(item.contribuyenteRuc ?? '').trim())
         .filter((ruc) => /^\d{13}$/.test(ruc))
     )]
@@ -108,7 +126,7 @@ Deno.serve(async (req) => {
       }
     }
 
-    const registros = items.map((item) => ({
+    const registros = itemsSeleccionados.map((item) => ({
       usuario_id: usuario.id,
       nombre_guardado: String(nombre).trim(),
       clave_acceso: item.claveAcceso,
@@ -136,18 +154,36 @@ Deno.serve(async (req) => {
 
     if (error) throw error
 
-    const { error: errorBorrado } = await admin
-      .from('borradores_analisis')
-      .delete()
-      .eq('usuario_id', usuario.id)
-    if (errorBorrado) throw errorBorrado
+    for (const borrador of borradores ?? []) {
+      const restantes = (borrador.datos?.items ?? []).filter(
+        (item: any) => !clavesAcceso.includes(String(item.claveAcceso ?? ''))
+      )
+      if (restantes.length === 0) {
+        const { error: errorBorrado } = await admin
+          .from('borradores_analisis')
+          .delete()
+          .eq('usuario_id', usuario.id)
+          .eq('cliente_ruc', borrador.cliente_ruc ?? '')
+        if (errorBorrado) throw errorBorrado
+      } else {
+        const { error: errorActualizacion } = await admin
+          .from('borradores_analisis')
+          .update({
+            datos: { ...borrador.datos, items: restantes },
+            updated_at: new Date().toISOString(),
+          })
+          .eq('usuario_id', usuario.id)
+          .eq('cliente_ruc', borrador.cliente_ruc ?? '')
+        if (errorActualizacion) throw errorActualizacion
+      }
+    }
 
     await registrarLog(admin, {
       usuarioId: usuario.id,
       rolActor: 'usuario',
       accion: 'GUARDAR_FACTURA',
       entidad: 'factura',
-      detalle: { nombre_guardado: nombre, cantidad: registros.length },
+      detalle: { nombre_guardado: nombre, cantidad: registros.length, claves_acceso: clavesAcceso },
     })
 
     return new Response(

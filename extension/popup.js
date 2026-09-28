@@ -3,6 +3,10 @@ const appView = document.getElementById('appView');
 const sesionInfo = document.getElementById('sesionInfo');
 const statusDiv = document.getElementById('status');
 
+document.getElementById('openPanelBtn').addEventListener('click', () => {
+  chrome.tabs.create({ url: 'http://localhost:3000' });
+});
+
 async function refrescarVista() {
   const { sesion } = await chrome.runtime.sendMessage({ accion: 'OBTENER_SESION' });
   if (sesion?.access_token) {
