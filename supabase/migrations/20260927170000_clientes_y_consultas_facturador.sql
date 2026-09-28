@@ -2,7 +2,7 @@ create table if not exists public.clientes (
   id uuid primary key default gen_random_uuid(),
   usuario_id uuid not null references auth.users(id) on delete cascade,
   contribuyente_id uuid references public.contribuyentes(id) on delete set null,
-  ruc text not null,
+  ruc text,
   razon_social text not null,
   correo text,
   telefono text,
@@ -12,12 +12,52 @@ create table if not exists public.clientes (
   notas text,
   activo boolean not null default true,
   creado_en timestamptz not null default now(),
-  actualizado_en timestamptz not null default now(),
-  unique (usuario_id, ruc)
+  actualizado_en timestamptz not null default now()
 );
+
+alter table public.clientes
+  add column if not exists contribuyente_id uuid references public.contribuyentes(id) on delete set null,
+  add column if not exists ruc text,
+  add column if not exists razon_social text,
+  add column if not exists correo text,
+  add column if not exists telefono text,
+  add column if not exists dia_limite_declaracion smallint,
+  add column if not exists notas text,
+  add column if not exists activo boolean not null default true,
+  add column if not exists creado_en timestamptz not null default now(),
+  add column if not exists actualizado_en timestamptz not null default now();
+
+do $$
+begin
+  if exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public'
+      and table_name = 'clientes'
+      and column_name = 'nombre'
+  ) then
+    execute $sql$
+      update public.clientes
+      set razon_social = coalesce(nullif(btrim(razon_social), ''), nullif(btrim(nombre), ''), 'Cliente sin nombre')
+      where razon_social is null or btrim(razon_social) = ''
+    $sql$;
+    execute 'alter table public.clientes alter column nombre drop not null';
+  else
+    update public.clientes
+    set razon_social = 'Cliente sin nombre'
+    where razon_social is null or btrim(razon_social) = '';
+  end if;
+end $$;
+
+alter table public.clientes
+  alter column razon_social set not null,
+  drop constraint if exists clientes_dia_limite_declaracion_check,
+  add constraint clientes_dia_limite_declaracion_check
+    check (dia_limite_declaracion is null or dia_limite_declaracion between 1 and 31);
 
 create index if not exists clientes_usuario_nombre_idx
   on public.clientes (usuario_id, razon_social);
+create unique index if not exists clientes_usuario_ruc_unique
+  on public.clientes (usuario_id, ruc);
 
 alter table public.clientes enable row level security;
 

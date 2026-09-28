@@ -39,7 +39,7 @@ type Borrador = {
 type Cliente = {
   id: string;
   contribuyente_id: string | null;
-  ruc: string;
+  ruc: string | null;
   razon_social: string;
   correo: string | null;
   telefono: string | null;
@@ -482,7 +482,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, on
             <label className="text-sm font-semibold">Cliente asociado (opcional)
               <select value={sriClientId} onChange={(event) => setSriClientId(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2" disabled={!sriContributorId}>
                 <option value="">Sin cliente asociado</option>
-                {selectedContributorClients.map((cliente) => <option key={cliente.id} value={cliente.id}>{cliente.ruc} — {cliente.razon_social}</option>)}
+                {selectedContributorClients.map((cliente) => <option key={cliente.id} value={cliente.id}>{cliente.ruc ?? "Sin RUC"} — {cliente.razon_social}</option>)}
               </select>
             </label>
             <label className="text-sm font-semibold">Usuario del Facturador
@@ -610,7 +610,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, on
             const contributor = contribuyentes.find((item) => item.id === cliente.contribuyente_id);
             const invoiceCount = contributor ? facturas.filter((factura) => factura.contribuyente_id === contributor.id).length : 0;
             return <article key={cliente.id} className="rounded-xl border border-slate-200 p-4">
-              <div className="flex items-start justify-between gap-3"><div><h3 className="font-bold">{cliente.razon_social}</h3><p className="font-mono text-xs text-slate-500">{cliente.ruc}</p></div><span className="rounded-full bg-blue-50 px-3 py-1 text-xs font-bold text-blue-700">{invoiceCount} comprobantes</span></div>
+              <div className="flex items-start justify-between gap-3"><div><h3 className="font-bold">{cliente.razon_social}</h3><p className="font-mono text-xs text-slate-500">{cliente.ruc ?? "Sin RUC"}</p></div><span className="rounded-full bg-blue-50 px-3 py-1 text-xs font-bold text-blue-700">{invoiceCount} comprobantes</span></div>
               <div className="mt-3 space-y-1 text-sm text-slate-600"><p>{cliente.correo || "Sin correo"} · {cliente.telefono || "Sin teléfono"}</p><p>{cliente.dia_limite_declaracion ? "Día habitual de declaración: " + cliente.dia_limite_declaracion : "Día de declaración no configurado"}</p>{cliente.notas && <p className="mt-2 whitespace-pre-wrap text-slate-500">{cliente.notas}</p>}</div>
             </article>;
           })}{clientes.length === 0 && <p className="p-5 text-sm text-slate-500 md:col-span-2">Aún no guardas clientes. Puedes guardar un contribuyente oficial o ingresar sus datos manualmente.</p>}</div>
