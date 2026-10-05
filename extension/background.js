@@ -68,13 +68,13 @@ async function iniciarSesion(email, password) {
   if (!res.ok) throw new Error(data.error_description || data.msg || 'Credenciales inválidas');
 
     await chrome.storage.local.set({
-    sesion: {
-      access_token: data.access_token,
-      refresh_token: data.refresh_token,
-      email,
-      expira_en: Date.now() + (data.expires_in * 1000)
-    }
-  });
+      sesion: {
+        access_token: data.access_token,
+        refresh_token: data.refresh_token,
+        email,
+        expira_en: Date.now() + (data.expires_in * 1000)
+      }
+    });
   return { email };
 }
 

@@ -50,6 +50,11 @@ app.add_middleware(
 )
 
 
+@app.get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_error_without_request_values(
     _request: Request,

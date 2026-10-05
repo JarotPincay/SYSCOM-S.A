@@ -101,6 +101,18 @@ class PeriodTests(unittest.TestCase):
             resolve_period(request, date(2026, 9, 27))
 
 
+class HealthEndpointTests(unittest.IsolatedAsyncioTestCase):
+    async def test_health_endpoint_returns_ok(self):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=service.app),
+            base_url="http://test",
+        ) as client:
+            response = await client.get("/health")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"status": "ok"})
+
+
 class SupabaseAuthTests(unittest.IsolatedAsyncioTestCase):
     async def test_access_token_is_validated_with_supabase_user_endpoint(self):
         observed_headers = {}

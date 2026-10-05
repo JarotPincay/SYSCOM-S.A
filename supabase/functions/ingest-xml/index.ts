@@ -1,6 +1,6 @@
 // ingest-xml
 // Recibe lotes desde la extensión (XML crudo + metadata). NO calcula nada de negocio.
-// Acumula todo en el borrador (1 fila por usuario) hasta que se guarde con nombre.
+// Mantiene los comprobantes temporalmente hasta que el usuario elija cuáles seguir.
 import { corsHeaders } from '../_shared/cors.ts'
 import {
   crearClienteAdmin,
@@ -99,7 +99,7 @@ Deno.serve(async (req) => {
     // Traer todos los borradores para acumular sin perder datos de otros contribuyentes.
     const { data: borradoresActuales, error: errorConsulta } = await admin
       .from('borradores_analisis')
-      .select('cliente_identificacion, contribuyente_id, contribuyente_ruc, contribuyente_nombre, datos')
+      .select('cliente_identificacion, contribuyente_ruc, contribuyente_nombre, datos, updated_at')
       .eq('usuario_id', usuario.id)
     if (errorConsulta) throw errorConsulta
 
@@ -113,8 +113,8 @@ Deno.serve(async (req) => {
             borrador.contribuyente_ruc ??
             contribuyenteRucLote,
           contribuyenteNombre: item.contribuyenteNombre ?? borrador.contribuyente_nombre ?? null,
-          contribuyenteId: item.contribuyenteId ?? borrador.contribuyente_id ?? null,
           datosContribuyente: item.datosContribuyente ?? borrador.datos?.contribuyente ?? null,
+          recibidoEn: item.recibidoEn ?? borrador.updated_at,
         }))
     )
 
@@ -129,10 +129,10 @@ Deno.serve(async (req) => {
       contribuyenteRuc: item.contribuyenteRuc ?? contribuyenteRucLote,
       contribuyenteNombre: item.contribuyenteNombre ?? null,
       datosContribuyente: item.datosContribuyente ?? null,
-      contribuyenteId: item.contribuyenteId ?? null,
+      recibidoEn: new Date().toISOString(),
     }))
 
-    // upsert por claveAcceso dentro del arreglo del borrador (sin duplicar filas)
+    // Upsert por clave de acceso en la bandeja temporal.
     const clavesNuevas = new Set(itemsNuevos.map((n: any) => n.claveAcceso))
     const itemsCombinados = [
       ...itemsPrevios.filter((i: any) => !clavesNuevas.has(i.claveAcceso)),
@@ -160,40 +160,11 @@ Deno.serve(async (req) => {
       const datosOficiales = datosEnviados && Object.keys(datosEnviados).length > 0
         ? datosEnviados
         : await consultarDatosOficiales(contribuyenteRuc) ?? {}
-      const { data: contribuyente, error: errorContribuyente } = await admin
-        .from('contribuyentes')
-        .upsert({
-          usuario_id: usuario.id,
-          ruc: contribuyenteRuc,
-          razon_social: datosOficiales.razonSocial ?? grupo.nombre,
-          estado: datosOficiales.estado ?? null,
-          actividad_principal: datosOficiales.actividadPrincipal ?? null,
-          tipo_contribuyente: datosOficiales.tipoContribuyente ?? null,
-          regimen: datosOficiales.regimen ?? null,
-          categoria: datosOficiales.categoria ?? null,
-          obligado_contabilidad: datosOficiales.obligadoContabilidad ?? null,
-          agente_retencion: datosOficiales.agenteRetencion ?? null,
-          contribuyente_especial: datosOficiales.contribuyenteEspecial ?? null,
-          fecha_inicio_actividades: fechaSRI(datosOficiales.fechaInicioActividades),
-          fecha_actualizacion: fechaSRI(datosOficiales.fechaActualizacion),
-          fecha_cese_actividades: fechaSRI(datosOficiales.fechaCeseActividades),
-          fecha_reinicio_actividades: fechaSRI(datosOficiales.fechaReinicioActividades),
-          datos_oficiales: datosOficiales.datosOficiales ?? datosOficiales,
-          actualizado_en: ahora,
-        }, { onConflict: 'usuario_id,ruc' })
-        .select('id')
-        .single()
-      if (errorContribuyente) throw errorContribuyente
-
-      grupo.items.forEach((item: any) => {
-        item.contribuyenteId = contribuyente.id
-      })
-
       const { error } = await admin.from('borradores_analisis').upsert(
         {
           usuario_id: usuario.id,
           cliente_identificacion: contribuyenteRuc,
-          contribuyente_id: contribuyente.id,
+          contribuyente_id: null,
           contribuyente_ruc: contribuyenteRuc,
           contribuyente_nombre: grupo.nombre,
           datos: {
@@ -229,13 +200,13 @@ Deno.serve(async (req) => {
     await registrarLog(admin, {
       usuarioId: usuario.id,
       rolActor: 'usuario',
-      accion: 'INGESTA_LOTE_BORRADOR',
-      entidad: 'borrador',
-      detalle: { cantidad_recibida: lote.length, total_en_borrador: itemsCombinados.length },
+      accion: 'INGESTA_LOTE_TEMPORAL',
+      entidad: 'comprobantes_temporales',
+      detalle: { cantidad_recibida: lote.length, total_disponibles: itemsCombinados.length },
     })
 
     return new Response(
-      JSON.stringify({ success: true, total_en_borrador: itemsCombinados.length }),
+      JSON.stringify({ success: true, total_disponibles: itemsCombinados.length }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' }, status: 200 }
     )
   } catch (error) {

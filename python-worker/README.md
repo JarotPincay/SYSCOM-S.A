@@ -2,6 +2,13 @@
 
 This isolated FastAPI service validates the caller's Supabase access token against `/auth/v1/user`, checks ownership of the selected contributor/client, then logs in to SRI. It downloads visible XML files sequentially, analyzes them with `parser.py`, and persists the consultation, invoice fields, parsed analysis, and original XML through Supabase PostgREST using the caller's token and RLS. SRI username/password, cookies, and JSF ViewState remain only in memory for the request and are never persisted or logged.
 
+There are two separate environment templates in this folder:
+
+- `.env.example` is for the consultation API described here. Copy it to `.env` and fill in the API settings. It does not need a service-role key.
+- `.env.worker.example` is only for the separate background worker in `worker.py`. It requires a service-role key; never use that key for the API or add it to Railway's API variables.
+
+Git ignores local `.env` files. Keep real credentials in `.env` locally or in Railway's Variables; do not commit them.
+
 Apply the `supabase/migrations/20260927170000_clientes_y_consultas_facturador.sql` migration before enabling this endpoint. Install the Python worker requirements and configure `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `CORS_ALLOWED_ORIGINS` (comma-separated exact origins). The consultation API does not use a Supabase service-role key. Set `NEXT_PUBLIC_FACTURADOR_API_URL` in the frontend environment to the deployed HTTPS service URL. Start it locally from the repository root:
 
 ```powershell
@@ -31,4 +38,36 @@ Run the isolated protocol/date tests with:
 
 ```powershell
 python -m unittest discover -s python-worker -p "test_*.py"
+```
+
+## Deploy with Railway
+
+Create a Railway service from this repository and set its **Root Directory** to `python-worker`. Railway detects the Dockerfile and `railway.toml` there; the configuration probes `/health`, and Railway provides the `PORT` variable automatically. Add these service variables in Railway:
+
+- `SUPABASE_URL`: Supabase project URL.
+- `SUPABASE_ANON_KEY`: Supabase publishable/anon key (not the service-role key).
+- `CORS_ALLOWED_ORIGINS`: exact frontend origins, comma-separated, for example `http://localhost:3000,https://your-frontend.example`.
+
+After Railway deploys, use its public HTTPS domain in the frontend environment as `NEXT_PUBLIC_FACTURADOR_API_URL`, with no `/api/...` suffix. Restart/redeploy the frontend after changing that variable. The service health-check endpoint is `/health`.
+
+## Build and run with Docker
+
+Run these commands from the repository root. Supply API environment variables through your deployment platform or a local, uncommitted env file; do not bake secrets into the image.
+
+```powershell
+Copy-Item python-worker\.env.example python-worker\.env
+# Edit python-worker\.env and fill in your API settings.
+docker build -t sysconsa-facturador-api -f python-worker\Dockerfile python-worker
+docker run --rm -p 8000:8000 --env-file python-worker\.env sysconsa-facturador-api
+```
+
+For a VPS, use the same image and Dockerfile. Configure the three API environment variables, publish the service behind HTTPS, and set `CORS_ALLOWED_ORIGINS` to the actual frontend origin.
+
+## Run locally without Docker
+
+Set `NEXT_PUBLIC_FACTURADOR_API_URL=http://127.0.0.1:8000` in the frontend `.env.local`, then restart the Next.js dev server. Configure the API's three variables above and start it from the repository root:
+
+```powershell
+python -m pip install -r python-worker\requirements.txt
+python -m uvicorn service:app --app-dir python-worker --host 127.0.0.1 --port 8000
 ```

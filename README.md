@@ -6,11 +6,11 @@
 Extensión Chrome (login + extracción)
         │  XML autorizado desde el portal SRI
         ▼
-Edge Function: ingest-xml        → acumula en borradores_analisis (1 fila por usuario e identificación)
+Edge Function: ingest-xml        → bandeja temporal Supabase (máximo 7 días)
         │
-        │  usuario revisa y presiona "Guardar" con un nombre
+        │  usuario selecciona comprobantes para seguimiento contable
         ▼
-Edge Function: guardar-definitivo → mueve todo a facturas_sri (PENDIENTE_ANALISIS)
+Edge Function: guardar-definitivo → crea contribuyente/facturas solo para seleccionados
         │
         ▼
 Worker Python (worker.py)         → ÚNICA fuente de verdad del parseo tributario
@@ -19,7 +19,7 @@ Worker Python (worker.py)         → ÚNICA fuente de verdad del parseo tributa
 facturas_totales / facturas_detalle / xml_parseado (ANALIZADO)
         │
         ▼
-Frontend (por construir) lee solo las tablas ya analizadas
+Frontend muestra XML temporales y el análisis guardado
 ```
 
 Piezas de control de acceso:
@@ -37,8 +37,12 @@ puede ser una cédula de 10 dígitos o un RUC de 13 dígitos. En facturas se tom
 
 ```bash
 # Desde el SQL editor de Supabase, o con la CLI:
-supabase db push --file sql/schema.sql
+supabase db push
 ```
+
+La migración `20260928000000_temporales_sri_siete_dias.sql` configura la
+limpieza horaria de comprobantes temporales con más de 7 días. Los comprobantes
+seleccionados para seguimiento no se eliminan con esa limpieza.
 
 Después crea tu primer superadmin (reemplaza el UUID por el de tu usuario ya
 registrado en Supabase Auth):
@@ -76,7 +80,7 @@ cd python-worker
 python -m venv venv
 source venv/bin/activate  # o venv\Scripts\activate en Windows
 pip install -r requirements.txt
-cp .env.example .env   # y completa tus credenciales
+cp .env.worker.example .env   # plantilla solo para el worker; completa tus credenciales localmente
 export $(cat .env | xargs)  # o usa python-dotenv si prefieres
 python worker.py
 ```
@@ -100,12 +104,21 @@ y las procesa.
    presiona "Extraer comprobantes".
 
 El panel vuelve a consultar los comprobantes de Supabase cada 15 segundos
-mientras está visible y al recuperar el foco, para reflejar las extracciones
-recientes sin recargar manualmente. Los XML extraídos aparecen como borradores
-hasta que selecciones los que quieras procesar y uses **Guardar y analizar**.
-Eso los envía a `facturas_sri` como pendientes para el worker Python; al terminar,
-el panel muestra el desglose y el detalle del XML analizado. Los borradores no
-seleccionados permanecen guardados.
+mientras está visible y al recuperar el foco. Muestra temporalmente todos los
+comprobantes extraídos con sus importes del XML. Usa las casillas y **Guardar
+selección para seguimiento** para conservar permanentemente solo los documentos
+que requieren seguimiento contable. Esos comprobantes crean/actualizan su
+contribuyente y pasan al worker Python; los no seleccionados se eliminan
+automáticamente después de 7 días.
+
+Al desplegar esta política en un proyecto existente, aplica primero las
+migraciones y actualiza las funciones:
+
+```bash
+supabase db push
+supabase functions deploy ingest-xml
+supabase functions deploy guardar-definitivo
+```
 
 Si se modifica la función de guardado, despliega su versión actualizada:
 
@@ -136,7 +149,7 @@ contra el mismo proyecto Supabase.
    vacío para ese usuario.
 5. Con el worker corriendo, en unos segundos debe cambiar a `ANALIZADO`, y
    `facturas_totales`/`facturas_detalle` deben poblarse.
-6. Revisa `logs_actividad`: debe haber entradas `INGESTA_LOTE_BORRADOR` y
+6. Revisa `logs_actividad`: debe haber entradas `INGESTA_LOTE_TEMPORAL` y
    `GUARDAR_FACTURA`.
 
 ## Pendiente (siguiente iteración)

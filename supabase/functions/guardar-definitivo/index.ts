@@ -1,7 +1,6 @@
 // guardar-definitivo
-// El usuario decide guardar su borrador con un nombre. A partir de aquí los
-// datos pasan a facturas_sri (estado_analisis = PENDIENTE_ANALISIS) y quedan
-// listos para que el worker de Python los procese. El borrador se elimina.
+// Solo los comprobantes elegidos para seguimiento pasan a las tablas permanentes
+// y a la cola de análisis del worker Python.
 import { corsHeaders } from '../_shared/cors.ts'
 import {
   crearClienteAdmin,
@@ -19,6 +18,12 @@ function convertirFechaSQL(fechaTexto: string | null): string | null {
   const [dia, mes, anio] = partes
   if (!dia || !mes || !anio || anio.length !== 4) return null
   return `${anio}-${mes.padStart(2, '0')}-${dia.padStart(2, '0')}`
+}
+
+function fechaOficialSQL(valor: unknown): string | null {
+  if (typeof valor !== 'string' || !valor.trim()) return null
+  const fecha = valor.trim().slice(0, 10)
+  return /^\d{4}-\d{2}-\d{2}$/.test(fecha) ? fecha : null
 }
 
 Deno.serve(async (req) => {
@@ -114,16 +119,34 @@ Deno.serve(async (req) => {
         .filter((ruc) => /^\d{13}$/.test(ruc))
     )]
     const contribuyentesPorRuc = new Map<string, string>()
-    if (rucs.length > 0) {
-      const { data: contribuyentes, error: errorContribuyentes } = await admin
+    for (const ruc of rucs) {
+      const item = itemsSeleccionados.find((candidate) => String(candidate.contribuyenteRuc ?? '').trim() === ruc)
+      const oficial = item?.datosContribuyente ?? {}
+      const { data: contribuyente, error: errorContribuyente } = await admin
         .from('contribuyentes')
-        .select('id, ruc')
-        .eq('usuario_id', usuario.id)
-        .in('ruc', rucs)
-      if (errorContribuyentes) throw errorContribuyentes
-      for (const contribuyente of contribuyentes ?? []) {
-        contribuyentesPorRuc.set(String(contribuyente.ruc), contribuyente.id)
-      }
+        .upsert({
+          usuario_id: usuario.id,
+          ruc,
+          razon_social: oficial.razonSocial ?? item?.contribuyenteNombre ?? null,
+          estado: oficial.estado ?? oficial.estadoContribuyenteRuc ?? null,
+          actividad_principal: oficial.actividadPrincipal ?? oficial.actividadEconomicaPrincipal ?? null,
+          tipo_contribuyente: oficial.tipoContribuyente ?? null,
+          regimen: oficial.regimen ?? null,
+          categoria: oficial.categoria ?? null,
+          obligado_contabilidad: oficial.obligadoContabilidad ?? oficial.obligadoLlevarContabilidad ?? null,
+          agente_retencion: oficial.agenteRetencion ?? null,
+          contribuyente_especial: oficial.contribuyenteEspecial ?? null,
+          fecha_inicio_actividades: fechaOficialSQL(oficial.fechaInicioActividades ?? oficial.informacionFechasContribuyente?.fechaInicioActividades),
+          fecha_actualizacion: fechaOficialSQL(oficial.fechaActualizacion ?? oficial.informacionFechasContribuyente?.fechaActualizacion),
+          fecha_cese_actividades: fechaOficialSQL(oficial.fechaCeseActividades ?? oficial.informacionFechasContribuyente?.fechaCese),
+          fecha_reinicio_actividades: fechaOficialSQL(oficial.fechaReinicioActividades ?? oficial.informacionFechasContribuyente?.fechaReinicioActividades),
+          datos_oficiales: oficial.datosOficiales ?? oficial,
+          actualizado_en: new Date().toISOString(),
+        }, { onConflict: 'usuario_id,ruc' })
+        .select('id')
+        .single()
+      if (errorContribuyente) throw errorContribuyente
+      contribuyentesPorRuc.set(ruc, contribuyente.id)
     }
 
     const registros = itemsSeleccionados.map((item) => ({
@@ -132,8 +155,7 @@ Deno.serve(async (req) => {
       clave_acceso: item.claveAcceso,
       cliente_identificacion: String(item.clienteIdentificacion ?? '').trim(),
       contribuyente_ruc: String(item.contribuyenteRuc ?? '').trim(),
-      contribuyente_id: item.contribuyenteId
-        ?? contribuyentesPorRuc.get(String(item.contribuyenteRuc ?? '').trim())
+      contribuyente_id: contribuyentesPorRuc.get(String(item.contribuyenteRuc ?? '').trim())
         ?? null,
       contribuyente_nombre: item.contribuyenteNombre
         ? String(item.contribuyenteNombre).trim()

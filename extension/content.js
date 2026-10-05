@@ -195,7 +195,7 @@
 
       if (respuesta?.exito) {
         console.log('Sysconsa: envío completado', respuesta.resumen);
-        alert('Descarga completada: los comprobantes fueron enviados a Sysconsa.');
+        alert('Descarga completada: los comprobantes están disponibles temporalmente en Sysconsa. Selecciona cuáles guardar para seguimiento contable; los demás se eliminarán después de 7 días.');
       } else {
         console.error('Sysconsa: error en envío', respuesta?.error);
         alert(`La descarga terminó con errores: ${respuesta?.error ?? 'no se pudo enviar el lote a Supabase.'}`);
