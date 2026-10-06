@@ -112,6 +112,43 @@ class HealthEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"status": "ok"})
 
+    async def test_sri_connectivity_diagnostic_requires_auth_and_returns_probe_metadata(self):
+        class MockSRIClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                pass
+
+            async def probe_login_page(self):
+                return {
+                    "reachable": True,
+                    "status_code": 200,
+                    "content_type": "text/html",
+                    "viewstate_present": True,
+                    "elapsed_ms": 12,
+                }
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=service.app),
+            base_url="http://test",
+        ) as client:
+            unauthorized = await client.post("/api/sri/diagnostics/connectivity")
+            self.assertEqual(unauthorized.status_code, 401)
+
+            service.app.dependency_overrides[service.validate_supabase_token] = lambda: {
+                "id": "test-user"
+            }
+            try:
+                with patch.object(service, "SRIInvoiceClient", MockSRIClient):
+                    response = await client.post("/api/sri/diagnostics/connectivity")
+            finally:
+                service.app.dependency_overrides.pop(service.validate_supabase_token, None)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["reachable"])
+        self.assertTrue(response.json()["viewstate_present"])
+
 
 class SupabaseAuthTests(unittest.IsolatedAsyncioTestCase):
     async def test_access_token_is_validated_with_supabase_user_endpoint(self):
@@ -306,6 +343,31 @@ class ConsultationPersistenceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SRIClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_login_page_connectivity_probe_reports_only_safe_metadata(self):
+        async def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text=LOGIN_HTML, headers={"Content-Type": "text/html"})
+
+        async with SRIInvoiceClient(transport=httpx.MockTransport(handler)) as client:
+            result = await client.probe_login_page()
+
+        self.assertTrue(result["reachable"])
+        self.assertEqual(result["status_code"], 200)
+        self.assertEqual(result["content_type"], "text/html")
+        self.assertTrue(result["viewstate_present"])
+        self.assertGreaterEqual(result["elapsed_ms"], 0)
+        self.assertNotIn("body", result)
+
+    async def test_login_page_connectivity_probe_returns_network_error_type_only(self):
+        async def handler(_request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectTimeout("private network diagnostic")
+
+        async with SRIInvoiceClient(transport=httpx.MockTransport(handler)) as client:
+            result = await client.probe_login_page()
+
+        self.assertFalse(result["reachable"])
+        self.assertEqual(result["error"], "ConnectTimeout")
+        self.assertNotIn("private network diagnostic", str(result))
+
     async def test_login_reports_safe_response_shape_when_sri_returns_no_redirect(self):
         response_body = (
             '<partial-response><changes><update id="loginForm:login">'

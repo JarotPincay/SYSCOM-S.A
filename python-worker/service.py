@@ -227,6 +227,14 @@ async def validate_supabase_token(
     return user
 
 
+@app.post("/api/sri/diagnostics/connectivity")
+async def diagnose_sri_connectivity(
+    _user: dict = Depends(validate_supabase_token),
+) -> dict:
+    async with SRIInvoiceClient() as sri:
+        return await sri.probe_login_page()
+
+
 def _supabase_headers(access_token: str, prefer: str | None = None) -> dict[str, str]:
     headers = {
         "apikey": os.environ["SUPABASE_ANON_KEY"],

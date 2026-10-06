@@ -30,6 +30,13 @@ Call `POST /api/sri/invoices/search` with `Authorization: Bearer <Supabase acces
 }
 ```
 
+To test Railway's outbound connection to the public SRI login page without
+submitting credentials or creating a consultation, call
+`POST /api/sri/diagnostics/connectivity` with the same valid Supabase bearer
+token and no request body. The response contains only reachability, HTTP status,
+content type, whether a JSF ViewState was found, elapsed time, or the network
+exception type; it never returns the SRI page content.
+
 Supported periods are `month`, `semester`, `year_to_date`, and `custom` (`start_date`/`end_date` use ISO `YYYY-MM-DD`). Current/in-progress Ecuador calendar periods end yesterday; completed past periods use their full calendar boundaries. `year_to_date` is limited to the current Ecuador calendar year. The SRI query currently filters `FACTURA` only and the response always sets `pagination_complete` to `false`: only the visible first page is supported, and other document types and SRI pagination have not been established. Each visible invoice is downloaded sequentially using its observed row action and parsed by `parser.py`.
 
 Successful requests persist the original XML and parsed information, associate saved invoices with the consultation, and return `consulta_id`, visible-page `sales_total`, `monthly_totals`, invoice rows, `pagination_complete`, and `pagination_note`. Consultations are marked `parcial` until page traversal is implemented. Failed SRI logins are recorded as failed consultations without saving credentials. A visible-page total is not a complete tax report and must not be treated as a final tax calculation.

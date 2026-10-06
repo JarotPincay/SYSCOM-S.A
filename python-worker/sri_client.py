@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from datetime import date
 from html.parser import HTMLParser
+from time import monotonic
 from typing import Any
 from urllib.parse import urljoin, urlparse
 import xml.etree.ElementTree as ElementTree
@@ -174,6 +175,28 @@ class SRIInvoiceClient:
 
     async def __aexit__(self, *_: object) -> None:
         await self._http.aclose()
+
+    async def probe_login_page(self) -> dict[str, Any]:
+        started_at = monotonic()
+        try:
+            response = await self._http.get(LOGIN_URL)
+        except httpx.HTTPError as error:
+            return {
+                "reachable": False,
+                "error": type(error).__name__,
+                "elapsed_ms": round((monotonic() - started_at) * 1000),
+            }
+
+        parser = _ViewStateParser()
+        if response.is_success and "html" in response.headers.get("content-type", "").lower():
+            parser.feed(response.text)
+        return {
+            "reachable": response.is_success,
+            "status_code": response.status_code,
+            "content_type": response.headers.get("content-type", ""),
+            "viewstate_present": parser.value is not None,
+            "elapsed_ms": round((monotonic() - started_at) * 1000),
+        }
 
     async def login(self, username: str, password: str) -> None:
         try:
