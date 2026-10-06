@@ -152,6 +152,7 @@ type FacturadorInvoice = {
   };
 };
 type FacturadorResult = {
+  detail?: string;
   consulta_id: string;
   period_start: string;
   period_end: string;
@@ -830,7 +831,9 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
       });
 
       const data = await response.json() as FacturadorResult;
-      if (!response.ok) throw new Error(data.detail || "Error al consultar");
+      if (!response.ok) {
+        throw new Error(typeof data.detail === "string" ? data.detail : "Error al consultar");
+      }
 
       setSriResult(data);
       setSriResultFromDb(false);
@@ -1336,10 +1339,10 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                         ["F. Reinicio Activ.", selectedContributor?.fecha_reinicio_actividades ?? "—"],
 
                         // Datos oficiales (datos_oficiales)
-                        ["Of. Representantes", selectedContributor?.datos_oficiales?.representantesLegales ?? "—"],
-                        ["Of. Estado RUC", selectedContributor?.datos_oficiales?.estadoContribuyenteRuc ?? "—"],
-                        ["Of. trans. Inexistente", selectedContributor?.datos_oficiales?.transaccionesInexistente ?? "—"],
-                        ["Of. Obl. Contab.", selectedContributor?.datos_oficiales?.obligadoLlevarContabilidad ?? "—"],
+                        ["Of. Representantes", officialValue(selectedContributor, ["representantesLegales"])],
+                        ["Of. Estado RUC", officialValue(selectedContributor, ["estadoContribuyenteRuc"])],
+                        ["Of. trans. Inexistente", officialValue(selectedContributor, ["transaccionesInexistente"])],
+                        ["Of. Obl. Contab.", officialValue(selectedContributor, ["obligadoLlevarContabilidad"])],
                       ].map(([label, value]) => <div key={label} className="min-w-0 rounded-lg border border-slate-800 bg-slate-800/60 p-2"><span className="block text-[9px] font-medium uppercase text-slate-400">{label}</span><span className="block font-bold text-slate-200">{value}</span></div>)}
                     </div>
                   )}
