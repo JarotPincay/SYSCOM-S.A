@@ -306,6 +306,30 @@ class ConsultationPersistenceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SRIClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_login_reports_safe_response_shape_when_sri_returns_no_redirect(self):
+        response_body = (
+            '<partial-response><changes><update id="loginForm:login">'
+            "<![CDATA[private login message]]></update>"
+            '<update id="javax.faces.ViewState">next-state</update>'
+            "</changes></partial-response>"
+        )
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                return httpx.Response(200, text=LOGIN_HTML)
+            return httpx.Response(200, text=response_body)
+
+        async with SRIInvoiceClient(transport=httpx.MockTransport(handler)) as client:
+            with self.assertRaisesRegex(
+                SRIClientError,
+                r"HTTP 200; root=partial-response, update_ids=javax\.faces\.ViewState,loginForm:login",
+            ) as error:
+                await client.login("private-user", "private-password")
+
+        self.assertNotIn("private login message", str(error.exception))
+        self.assertNotIn("private-user", str(error.exception))
+        self.assertNotIn("private-password", str(error.exception))
+
     async def test_login_reports_home_page_http_status_without_response_body(self):
         async def handler(request: httpx.Request) -> httpx.Response:
             if request.method == "GET" and request.url.path.endswith("login.html"):
@@ -338,6 +362,7 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
             if "loginForm:j_idt20" in body:
                 self.assertEqual(body["loginForm:nombreusuario"], ["private-user"])
                 self.assertEqual(body["loginForm:passwordInput"], ["private-password"])
+                self.assertEqual(body["javax.faces.partial.render"], ["loginForm:login"])
                 self.assertEqual(body["javax.faces.ViewState"], ["initial-state"])
                 return httpx.Response(200, text=LOGIN_RESPONSE)
             if "form:tabView:dataTableComprobantes:0:j_idt64" in body:

@@ -169,6 +169,7 @@ class SRIInvoiceClient:
                     "javax.faces.partial.ajax": "true",
                     "javax.faces.source": "loginForm:j_idt20",
                     "javax.faces.partial.execute": "@all",
+                    "javax.faces.partial.render": "loginForm:login",
                     "loginForm:j_idt20": "loginForm:j_idt20",
                     "loginForm": "loginForm",
                     "loginForm:nombreusuario": username,
@@ -188,7 +189,24 @@ class SRIInvoiceClient:
             None,
         )
         if not redirect:
-            raise SRIClientError("SRI rejected the login or returned an unexpected response.")
+            update_ids = sorted({
+                node.attrib["id"]
+                for node in root.iter()
+                if node.tag.rsplit("}", 1)[-1] == "update" and "id" in node.attrib
+            })
+            root_tag = root.tag.rsplit("}", 1)[-1]
+            logger.warning(
+                "SRI login returned HTTP %s without redirect; response root=%s, update_ids=%s.",
+                response.status_code,
+                root_tag,
+                update_ids,
+            )
+            response_summary = f"root={root_tag}, update_ids={','.join(update_ids) or 'none'}"
+            raise SRIClientError(
+                "SRI did not confirm the automated login "
+                f"(HTTP {response.status_code}; {response_summary}). "
+                "The credentials may still work in a browser; inspect the SRI login response."
+            )
         redirect_url = urljoin(f"{BASE_URL}/", redirect)
         parsed_redirect = urlparse(redirect_url)
         if parsed_redirect.netloc != urlparse(BASE_URL).netloc or not parsed_redirect.path.endswith(
