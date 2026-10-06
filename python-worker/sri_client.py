@@ -51,6 +51,27 @@ class _ViewStateParser(HTMLParser):
             self.value = attributes["value"]
 
 
+class _VisibleTextParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._hidden_depth = 0
+
+    def handle_starttag(self, tag: str, _attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in {"script", "style"}:
+            self._hidden_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in {"script", "style"} and self._hidden_depth:
+            self._hidden_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not self._hidden_depth:
+            text = " ".join(data.split())
+            if text:
+                self.parts.append(text)
+
+
 class _InvoiceTableParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -195,6 +216,22 @@ class SRIInvoiceClient:
                 if node.tag.rsplit("}", 1)[-1] == "update" and "id" in node.attrib
             })
             root_tag = root.tag.rsplit("}", 1)[-1]
+            login_update = next(
+                (
+                    node.text or ""
+                    for node in root.iter()
+                    if node.tag.rsplit("}", 1)[-1] == "update"
+                    and node.attrib.get("id") == "loginForm:login"
+                ),
+                "",
+            )
+            message_parser = _VisibleTextParser()
+            message_parser.feed(login_update)
+            login_message = " ".join(message_parser.parts)
+            for secret in (username, password):
+                if secret:
+                    login_message = login_message.replace(secret, "[redacted]")
+            login_message = login_message[:240]
             logger.warning(
                 "SRI login returned HTTP %s without redirect; response root=%s, update_ids=%s.",
                 response.status_code,
@@ -202,10 +239,11 @@ class SRIInvoiceClient:
                 update_ids,
             )
             response_summary = f"root={root_tag}, update_ids={','.join(update_ids) or 'none'}"
+            message_summary = f" SRI message: {login_message}" if login_message else ""
             raise SRIClientError(
                 "SRI did not confirm the automated login "
                 f"(HTTP {response.status_code}; {response_summary}). "
-                "The credentials may still work in a browser; inspect the SRI login response."
+                f"{message_summary or 'The credentials may still work in a browser; inspect the SRI login response.'}"
             )
         redirect_url = urljoin(f"{BASE_URL}/", redirect)
         parsed_redirect = urlparse(redirect_url)

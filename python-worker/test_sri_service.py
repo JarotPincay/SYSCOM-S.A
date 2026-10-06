@@ -309,7 +309,7 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_login_reports_safe_response_shape_when_sri_returns_no_redirect(self):
         response_body = (
             '<partial-response><changes><update id="loginForm:login">'
-            "<![CDATA[private login message]]></update>"
+            "<![CDATA[<div>Login rejected for private-user: private-password</div>]]></update>"
             '<update id="javax.faces.ViewState">next-state</update>'
             "</changes></partial-response>"
         )
@@ -326,7 +326,7 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
             ) as error:
                 await client.login("private-user", "private-password")
 
-        self.assertNotIn("private login message", str(error.exception))
+        self.assertIn("Login rejected for [redacted]: [redacted]", str(error.exception))
         self.assertNotIn("private-user", str(error.exception))
         self.assertNotIn("private-password", str(error.exception))
 
