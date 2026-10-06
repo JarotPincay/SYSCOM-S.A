@@ -13,7 +13,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 
 import service
 from service import ConsultationRequest, resolve_period
-from sri_client import InvoiceRecord, SRIInvoiceClient
+from sri_client import InvoiceRecord, SRIClientError, SRIInvoiceClient
 
 
 LOGIN_HTML = """
@@ -306,6 +306,23 @@ class ConsultationPersistenceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SRIClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_login_reports_home_page_http_status_without_response_body(self):
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path.endswith("login.html"):
+                return httpx.Response(200, text=LOGIN_HTML)
+            if request.method == "POST":
+                return httpx.Response(200, text=LOGIN_RESPONSE)
+            return httpx.Response(403, text="private upstream response")
+
+        async with SRIInvoiceClient(transport=httpx.MockTransport(handler)) as client:
+            with self.assertRaisesRegex(
+                SRIClientError,
+                r"SRI home page request failed \(HTTP 403\)\.",
+            ) as error:
+                await client.login("private-user", "private-password")
+
+        self.assertNotIn("private upstream response", str(error.exception))
+
     async def test_login_search_and_sequential_xml_download_protocol(self):
         requests: list[httpx.Request] = []
 

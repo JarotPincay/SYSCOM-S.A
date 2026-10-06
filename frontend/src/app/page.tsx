@@ -830,6 +830,13 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
         body: JSON.stringify(payload),
       });
 
+      const contentType = response.headers.get("content-type") ?? "";
+      if (!contentType.toLowerCase().includes("application/json")) {
+        throw new Error(
+          `La API respondió con HTTP ${response.status} en un formato inesperado. Revisa los logs de Railway.`,
+        );
+      }
+
       const data = await response.json() as FacturadorResult;
       if (!response.ok) {
         throw new Error(typeof data.detail === "string" ? data.detail : "Error al consultar");

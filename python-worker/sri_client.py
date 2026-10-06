@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -16,6 +17,7 @@ BASE_URL = "https://facturadorsri.sri.gob.ec/portal-facturadorsri-internet"
 LOGIN_URL = f"{BASE_URL}/login.html"
 SEARCH_URL = f"{BASE_URL}/pages/consultas/consultaComprobantesElectronicos.html"
 TIMEOUT = httpx.Timeout(30.0, connect=10.0)
+logger = logging.getLogger(__name__)
 
 
 class SRIClientError(Exception):
@@ -194,18 +196,30 @@ class SRIInvoiceClient:
         ):
             raise SRIClientError("SRI rejected the login or returned an unexpected response.")
 
-        try:
-            home_page = await self._http.get(redirect_url)
-            home_page.raise_for_status()
-            consultation_page = await self._http.get(SEARCH_URL)
-            consultation_page.raise_for_status()
-        except httpx.HTTPError:
-            raise SRIClientError("SRI consultation page request failed.") from None
+        home_page = await self._get_page(redirect_url, "home page")
+        consultation_page = await self._get_page(SEARCH_URL, "consultation page")
         parser = _ViewStateParser()
         parser.feed(consultation_page.text)
         self._view_state = parser.value
         if not self._view_state:
             raise SRIClientError("SRI consultation page did not provide JSF ViewState.")
+
+    async def _get_page(self, url: str, page_name: str) -> httpx.Response:
+        try:
+            response = await self._http.get(url)
+            response.raise_for_status()
+            return response
+        except httpx.HTTPStatusError as error:
+            status_code = error.response.status_code
+            logger.warning("SRI %s request returned HTTP %s.", page_name, status_code)
+            raise SRIClientError(
+                f"SRI {page_name} request failed (HTTP {status_code})."
+            ) from None
+        except httpx.HTTPError:
+            logger.warning("SRI %s request failed due to a network or timeout error.", page_name)
+            raise SRIClientError(
+                f"SRI {page_name} request failed due to a network or timeout error."
+            ) from None
 
     async def search(self, start_date: date, end_date: date) -> list[InvoiceRecord]:
         if not self._view_state:
