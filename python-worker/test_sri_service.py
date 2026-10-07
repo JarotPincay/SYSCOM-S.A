@@ -392,6 +392,40 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private-user", str(error.exception))
         self.assertNotIn("private-password", str(error.exception))
 
+    async def test_login_reports_http_status_without_upstream_response_body(self):
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                return httpx.Response(200, text=LOGIN_HTML)
+            return httpx.Response(403, text="private upstream response")
+
+        async with SRIInvoiceClient(transport=httpx.MockTransport(handler)) as client:
+            with self.assertRaisesRegex(
+                SRIClientError,
+                r"SRI login form submission failed \(HTTP 403\)\.",
+            ) as error:
+                await client.login("private-user", "private-password")
+
+        self.assertNotIn("private upstream response", str(error.exception))
+        self.assertNotIn("private-user", str(error.exception))
+        self.assertNotIn("private-password", str(error.exception))
+
+    async def test_login_reports_timeout_without_network_details(self):
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                return httpx.Response(200, text=LOGIN_HTML)
+            raise httpx.ReadTimeout("private timeout detail")
+
+        async with SRIInvoiceClient(transport=httpx.MockTransport(handler)) as client:
+            with self.assertRaisesRegex(
+                SRIClientError,
+                r"SRI login form submission timed out\.",
+            ) as error:
+                await client.login("private-user", "private-password")
+
+        self.assertNotIn("private timeout detail", str(error.exception))
+        self.assertNotIn("private-user", str(error.exception))
+        self.assertNotIn("private-password", str(error.exception))
+
     async def test_login_reports_home_page_http_status_without_response_body(self):
         async def handler(request: httpx.Request) -> httpx.Response:
             if request.method == "GET" and request.url.path.endswith("login.html"):

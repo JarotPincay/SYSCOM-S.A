@@ -748,43 +748,6 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     return () => { cancelled = true; };
   }, [activeContributorId, session.access_token]);
 
-  useEffect(() => {
-    let active = true;
-    let refreshing = false;
-    const refresh = async () => {
-      if (refreshing || document.visibilityState === "hidden") return;
-      refreshing = true;
-      if (active) setRefreshingData(true);
-      try {
-        await onRefreshData(session.access_token);
-        if (active) {
-          setDataRefreshError("");
-          setDataUpdatedAt(new Date());
-        }
-      } catch (exception) {
-        if (active) {
-          setDataRefreshError(exception instanceof Error ? exception.message : "No se pudieron actualizar los comprobantes.");
-        }
-      } finally {
-        refreshing = false;
-        if (active) setRefreshingData(false);
-      }
-    };
-    const refreshWhenVisible = () => {
-      if (document.visibilityState === "visible") void refresh();
-    };
-    void refresh();
-    const interval = window.setInterval(() => void refresh(), 15_000);
-    window.addEventListener("focus", refreshWhenVisible);
-    document.addEventListener("visibilitychange", refreshWhenVisible);
-    return () => {
-      active = false;
-      window.clearInterval(interval);
-      window.removeEventListener("focus", refreshWhenVisible);
-      document.removeEventListener("visibilitychange", refreshWhenVisible);
-    };
-  }, [onRefreshData, session.access_token]);
-
   // Cuando se carga el resultado, seleccionar todos los meses por defecto
   useEffect(() => {
     if (sriResult && Object.keys(sriResult.monthly_totals).length > 0) {
@@ -806,8 +769,28 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     setSriError("");
 
     try {
-      const apiUrl = (process.env.NEXT_PUBLIC_FACTURADOR_API_URL ?? "").trim().replace(/\/$/, "");
-      if (!apiUrl) throw new Error("Configura NEXT_PUBLIC_FACTURADOR_API_URL");
+      const configuredApiUrl = (process.env.NEXT_PUBLIC_FACTURADOR_API_URL ?? "").trim();
+      let apiUrl: URL;
+      try {
+        apiUrl = new URL(configuredApiUrl);
+      } catch {
+        throw new Error(
+          "Configura NEXT_PUBLIC_FACTURADOR_API_URL como URL absoluta, incluyendo https://.",
+        );
+      }
+      const isLocalHttp =
+        apiUrl.protocol === "http:" &&
+        (apiUrl.hostname === "localhost" || apiUrl.hostname === "127.0.0.1");
+      if (
+        (apiUrl.protocol !== "https:" && !isLocalHttp) ||
+        apiUrl.pathname !== "/" ||
+        apiUrl.search ||
+        apiUrl.hash
+      ) {
+        throw new Error(
+          "NEXT_PUBLIC_FACTURADOR_API_URL debe ser el dominio HTTPS de la API, sin rutas adicionales.",
+        );
+      }
 
       const contributorId = sriContributorId || contribuyentes[0]?.id;
       if (!contributorId) throw new Error("Selecciona el contribuyente");
@@ -821,7 +804,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
         year: String(fechaEcuador().year),
       };
 
-      const response = await fetch(`${apiUrl}/api/sri/invoices/search`, {
+      const response = await fetch(`${apiUrl.origin}/api/sri/invoices/search`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1396,7 +1379,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
               {documentMode === "purchases" ? (
                 <section className="flex min-h-[500px] flex-1 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
                   <div className="flex items-center justify-between bg-slate-900 px-4 py-3 text-white">
-                    <div><h2 className="text-xs font-bold uppercase tracking-wider">Comprobantes Cargados (Compras & Notas)</h2><p className="mt-1 text-[10px] text-slate-400">{dataRefreshError || (dataUpdatedAt ? `Actualizado ${dataUpdatedAt.toLocaleTimeString("es-EC")}` : "Actualizando desde Supabase…")}</p></div>
+                    <div><h2 className="text-xs font-bold uppercase tracking-wider">Comprobantes Cargados (Compras & Notas)</h2><p className="mt-1 text-[10px] text-slate-400">{dataRefreshError || (dataUpdatedAt ? `Actualizado ${dataUpdatedAt.toLocaleTimeString("es-EC")}` : "Usa Actualizar para consultar los datos más recientes.")}</p></div>
                     <div className="flex items-center gap-3"><span className="font-mono text-xs text-slate-400">{visibleFacturas.length + visibleBorradores.length} documentos</span><button type="button" onClick={() => void refreshDashboardData()} disabled={refreshingData} className="rounded-lg border border-slate-700 px-3 py-1.5 text-[10px] font-bold text-white hover:bg-slate-800 disabled:opacity-50">{refreshingData ? "Actualizando…" : "Actualizar"}</button></div>
                   </div>
                   <div className="flex flex-wrap items-center gap-3 border-b border-slate-200 bg-slate-50 px-3 py-2">

@@ -199,6 +199,7 @@ class SRIInvoiceClient:
         }
 
     async def login(self, username: str, password: str) -> None:
+        request_stage = "login page request"
         try:
             page = await self._http.get(LOGIN_URL)
             page.raise_for_status()
@@ -207,6 +208,7 @@ class SRIInvoiceClient:
             if not parser.value:
                 raise SRIClientError("SRI login page did not provide JSF ViewState.")
 
+            request_stage = "login form submission"
             response = await self._http.post(
                 LOGIN_URL,
                 data={
@@ -223,8 +225,40 @@ class SRIInvoiceClient:
                 headers={"Faces-Request": "partial/ajax"},
             )
             response.raise_for_status()
+        except httpx.HTTPStatusError as error:
+            status_code = error.response.status_code
+            logger.warning(
+                "SRI %s returned HTTP %s.",
+                request_stage,
+                status_code,
+            )
+            raise SRIClientError(
+                f"SRI {request_stage} failed (HTTP {status_code})."
+            ) from None
+        except httpx.TimeoutException as error:
+            logger.warning(
+                "SRI %s timed out (%s).",
+                request_stage,
+                type(error).__name__,
+            )
+            raise SRIClientError(f"SRI {request_stage} timed out.") from None
+        except httpx.RequestError as error:
+            logger.warning(
+                "SRI %s failed due to a network error (%s).",
+                request_stage,
+                type(error).__name__,
+            )
+            raise SRIClientError(
+                f"SRI {request_stage} failed due to a network error."
+            ) from None
         except httpx.HTTPError:
-            raise SRIClientError("SRI login request failed.") from None
+            logger.warning(
+                "SRI %s failed due to an HTTP client error.",
+                request_stage,
+            )
+            raise SRIClientError(
+                f"SRI {request_stage} failed."
+            ) from None
 
         root = _xml_root(response.content)
         redirect = next(
