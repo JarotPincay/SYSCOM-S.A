@@ -363,10 +363,26 @@ class SRIInvoiceClient:
             raise SRIClientError(
                 f"SRI {page_name} request failed (HTTP {status_code})."
             ) from None
-        except httpx.HTTPError:
-            logger.warning("SRI %s request failed due to a network or timeout error.", page_name)
+        except httpx.TimeoutException as error:
+            error_type = type(error).__name__
+            logger.warning("SRI %s request timed out (%s).", page_name, error_type)
             raise SRIClientError(
-                f"SRI {page_name} request failed due to a network or timeout error."
+                f"SRI {page_name} request timed out ({error_type})."
+            ) from None
+        except httpx.RequestError as error:
+            error_type = type(error).__name__
+            logger.warning(
+                "SRI %s request failed due to a network error (%s).",
+                page_name,
+                error_type,
+            )
+            raise SRIClientError(
+                f"SRI {page_name} request failed due to a network error ({error_type})."
+            ) from None
+        except httpx.HTTPError:
+            logger.warning("SRI %s request failed due to an HTTP client error.", page_name)
+            raise SRIClientError(
+                f"SRI {page_name} request failed due to an HTTP client error."
             ) from None
 
     async def search(self, start_date: date, end_date: date) -> list[InvoiceRecord]:

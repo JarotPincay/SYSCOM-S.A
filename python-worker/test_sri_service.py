@@ -446,6 +446,25 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertNotIn("private upstream response", str(error.exception))
 
+    async def test_login_reports_home_page_timeout_type_without_private_details(self):
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path.endswith("login.html"):
+                return httpx.Response(200, text=LOGIN_HTML)
+            if request.method == "POST":
+                return httpx.Response(200, text=LOGIN_RESPONSE)
+            raise httpx.ReadTimeout("private timeout detail")
+
+        async with SRIInvoiceClient(transport=httpx.MockTransport(handler)) as client:
+            with self.assertRaisesRegex(
+                SRIClientError,
+                r"SRI home page request timed out \(ReadTimeout\)\.",
+            ) as error:
+                await client.login("private-user", "private-password")
+
+        self.assertNotIn("private timeout detail", str(error.exception))
+        self.assertNotIn("private-user", str(error.exception))
+        self.assertNotIn("private-password", str(error.exception))
+
     async def test_login_search_and_sequential_xml_download_protocol(self):
         requests: list[httpx.Request] = []
 
