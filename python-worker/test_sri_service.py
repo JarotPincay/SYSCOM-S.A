@@ -152,6 +152,53 @@ class HealthEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(response.json()["reachable"])
         self.assertTrue(response.json()["viewstate_present"])
 
+    async def test_sri_login_diagnostic_requires_auth_and_does_not_query_invoices(self):
+        calls = []
+
+        class MockSRIClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                pass
+
+            async def diagnose_login(self, username, password):
+                calls.append((username, password))
+                return {
+                    "home_page_reached": True,
+                    "home_page_status": 200,
+                    "content_type": "text/html;charset=UTF-8",
+                    "final_path": "/portal-facturadorsri-internet/pages/inicio.html",
+                    "login_form_present": False,
+                }
+
+        payload = {
+            "username": "private-sri-user",
+            "password": "private-sri-password",
+        }
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=service.app),
+            base_url="http://test",
+        ) as client:
+            unauthorized = await client.post("/api/sri/diagnostics/login", json=payload)
+            self.assertEqual(unauthorized.status_code, 401)
+
+            service.app.dependency_overrides[service.validate_supabase_token] = lambda: {
+                "id": "test-user"
+            }
+            try:
+                with patch.object(service, "SRIInvoiceClient", MockSRIClient):
+                    response = await client.post("/api/sri/diagnostics/login", json=payload)
+            finally:
+                service.app.dependency_overrides.pop(service.validate_supabase_token, None)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["home_page_reached"])
+        self.assertFalse(response.json()["login_form_present"])
+        self.assertEqual(calls, [("private-sri-user", "private-sri-password")])
+        self.assertNotIn("private-sri-user", response.text)
+        self.assertNotIn("private-sri-password", response.text)
+
 
 class SupabaseAuthTests(unittest.IsolatedAsyncioTestCase):
     async def test_access_token_is_validated_with_supabase_user_endpoint(self):
@@ -464,6 +511,39 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private timeout detail", str(error.exception))
         self.assertNotIn("private-user", str(error.exception))
         self.assertNotIn("private-password", str(error.exception))
+
+    async def test_login_diagnostic_stops_at_home_page_and_returns_safe_metadata(self):
+        requests: list[httpx.Request] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if request.method == "GET" and request.url.path.endswith("login.html"):
+                return httpx.Response(200, text=LOGIN_HTML)
+            if request.method == "POST":
+                return httpx.Response(200, text=LOGIN_RESPONSE)
+            return httpx.Response(
+                200,
+                text="<html><body>Private account home</body></html>",
+                headers={"Content-Type": "text/html;charset=UTF-8"},
+            )
+
+        async with SRIInvoiceClient(transport=httpx.MockTransport(handler)) as client:
+            result = await client.diagnose_login("private-user", "private-password")
+
+        self.assertTrue(result["home_page_reached"])
+        self.assertEqual(result["home_page_status"], 200)
+        self.assertEqual(
+            result["final_path"],
+            "/portal-facturadorsri-internet/pages/inicio.html",
+        )
+        self.assertFalse(result["login_form_present"])
+        self.assertEqual(len(requests), 3)
+        self.assertTrue(requests[0].url.path.endswith("login.html"))
+        self.assertEqual(requests[1].method, "POST")
+        self.assertTrue(requests[2].url.path.endswith("inicio.html"))
+        self.assertNotIn("Private account home", str(result))
+        self.assertNotIn("private-user", str(result))
+        self.assertNotIn("private-password", str(result))
 
     async def test_login_search_and_sequential_xml_download_protocol(self):
         requests: list[httpx.Request] = []

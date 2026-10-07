@@ -232,7 +232,11 @@ class SRIInvoiceClient:
             "elapsed_ms": round((monotonic() - started_at) * 1000),
         }
 
-    async def login(self, username: str, password: str) -> None:
+    async def _login_and_get_home(
+        self,
+        username: str,
+        password: str,
+    ) -> httpx.Response:
         request_stage = "login page request"
         try:
             page = await self._http.get(LOGIN_URL)
@@ -344,7 +348,25 @@ class SRIInvoiceClient:
         ):
             raise SRIClientError("SRI rejected the login or returned an unexpected response.")
 
-        home_page = await self._get_page(redirect_url, "home page")
+        return await self._get_page(redirect_url, "home page")
+
+    async def diagnose_login(self, username: str, password: str) -> dict[str, Any]:
+        home_page = await self._login_and_get_home(username, password)
+        final_path = urlparse(str(home_page.url)).path
+        login_parser = _LoginFormParser()
+        if "html" in home_page.headers.get("content-type", "").lower():
+            login_parser.feed(home_page.text)
+        login_form_present = login_parser.submit_id is not None
+        return {
+            "home_page_reached": home_page.is_success,
+            "home_page_status": home_page.status_code,
+            "content_type": home_page.headers.get("content-type", ""),
+            "final_path": final_path,
+            "login_form_present": login_form_present,
+        }
+
+    async def login(self, username: str, password: str) -> None:
+        await self._login_and_get_home(username, password)
         consultation_page = await self._get_page(SEARCH_URL, "consultation page")
         parser = _ViewStateParser()
         parser.feed(consultation_page.text)

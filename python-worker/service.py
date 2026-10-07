@@ -106,6 +106,13 @@ class ConsultationRequest(BaseModel):
         return self
 
 
+class SRILoginDiagnosticRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(min_length=1, max_length=200, repr=False)
+    password: str = Field(min_length=1, max_length=500, repr=False)
+
+
 class InvoiceResult(BaseModel):
     date: str
     document_type: str
@@ -233,6 +240,18 @@ async def diagnose_sri_connectivity(
 ) -> dict:
     async with SRIInvoiceClient() as sri:
         return await sri.probe_login_page()
+
+
+@app.post("/api/sri/diagnostics/login")
+async def diagnose_sri_login(
+    request: SRILoginDiagnosticRequest,
+    _user: dict = Depends(validate_supabase_token),
+) -> dict:
+    async with SRIInvoiceClient() as sri:
+        try:
+            return await sri.diagnose_login(request.username, request.password)
+        except SRIClientError as error:
+            raise HTTPException(status_code=502, detail=str(error)) from None
 
 
 def _supabase_headers(access_token: str, prefer: str | None = None) -> dict[str, str]:
