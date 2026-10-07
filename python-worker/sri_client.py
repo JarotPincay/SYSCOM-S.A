@@ -52,6 +52,40 @@ class _ViewStateParser(HTMLParser):
             self.value = attributes["value"]
 
 
+class _LoginFormParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.view_state: str | None = None
+        self.submit_id: str | None = None
+        self._in_login_form = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        if tag.lower() == "form":
+            self._in_login_form = attributes.get("id") == "loginForm"
+        if not self._in_login_form:
+            return
+
+        if (
+            tag.lower() == "input"
+            and attributes.get("name") == "javax.faces.ViewState"
+            and attributes.get("value") is not None
+        ):
+            self.view_state = attributes["value"]
+
+        is_submit = tag.lower() == "button" or (
+            tag.lower() == "input"
+            and (attributes.get("type") or "").lower() in {"submit", "image"}
+        )
+        element_id = attributes.get("id")
+        if is_submit and element_id and attributes.get("name") == element_id:
+            self.submit_id = element_id
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "form":
+            self._in_login_form = False
+
+
 class _VisibleTextParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -203,24 +237,25 @@ class SRIInvoiceClient:
         try:
             page = await self._http.get(LOGIN_URL)
             page.raise_for_status()
-            parser = _ViewStateParser()
+            parser = _LoginFormParser()
             parser.feed(page.text)
-            if not parser.value:
+            if not parser.view_state:
                 raise SRIClientError("SRI login page did not provide JSF ViewState.")
+            if not parser.submit_id:
+                raise SRIClientError("SRI login page did not provide its submit control.")
 
             request_stage = "login form submission"
             response = await self._http.post(
                 LOGIN_URL,
                 data={
                     "javax.faces.partial.ajax": "true",
-                    "javax.faces.source": "loginForm:j_idt20",
+                    "javax.faces.source": parser.submit_id,
                     "javax.faces.partial.execute": "@all",
-                    "javax.faces.partial.render": "loginForm:login",
-                    "loginForm:j_idt20": "loginForm:j_idt20",
+                    parser.submit_id: parser.submit_id,
                     "loginForm": "loginForm",
                     "loginForm:nombreusuario": username,
                     "loginForm:passwordInput": password,
-                    "javax.faces.ViewState": parser.value,
+                    "javax.faces.ViewState": parser.view_state,
                 },
                 headers={"Faces-Request": "partial/ajax"},
             )

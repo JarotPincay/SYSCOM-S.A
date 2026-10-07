@@ -17,7 +17,10 @@ from sri_client import InvoiceRecord, SRIClientError, SRIInvoiceClient
 
 
 LOGIN_HTML = """
-<html><form><input type="hidden" name="javax.faces.ViewState" value="initial-state"></form></html>
+<html><form id="loginForm">
+  <input type="hidden" name="javax.faces.ViewState" value="initial-state">
+  <button id="loginForm:j_idt23" name="loginForm:j_idt23">Ingresar</button>
+</form></html>
 """
 LOGIN_RESPONSE = """
 <partial-response>
@@ -455,10 +458,12 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
                     return httpx.Response(200, text="<html>Inicio</html>")
                 return httpx.Response(200, text=CONSULTATION_HTML)
             body = parse_qs(request.content.decode())
-            if "loginForm:j_idt20" in body:
+            if "loginForm:j_idt23" in body:
                 self.assertEqual(body["loginForm:nombreusuario"], ["private-user"])
                 self.assertEqual(body["loginForm:passwordInput"], ["private-password"])
-                self.assertEqual(body["javax.faces.partial.render"], ["loginForm:login"])
+                self.assertEqual(body["javax.faces.source"], ["loginForm:j_idt23"])
+                self.assertEqual(body["javax.faces.partial.execute"], ["@all"])
+                self.assertNotIn("javax.faces.partial.render", body)
                 self.assertEqual(body["javax.faces.ViewState"], ["initial-state"])
                 return httpx.Response(200, text=LOGIN_RESPONSE)
             if "form:tabView:dataTableComprobantes:0:j_idt64" in body:
