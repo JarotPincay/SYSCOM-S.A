@@ -638,6 +638,59 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private-sri-user", str(result))
         self.assertNotIn("private-sri-password", str(result))
 
+    async def test_playwright_query_reports_failed_stage_without_browser_error_text(self):
+        class FakePage:
+            async def goto(self, *_args, **_kwargs):
+                raise sri_browser.PlaywrightError("private browser detail")
+
+        class FakeBrowser:
+            async def new_page(self):
+                return FakePage()
+
+            async def close(self):
+                raise sri_browser.PlaywrightError("private cleanup detail")
+
+        class FakePlaywright:
+            async def stop(self):
+                return None
+
+        class FakePlaywrightManager:
+            async def start(self):
+                return FakePlaywright()
+
+        async def fake_start_browser():
+            return FakePlaywright(), FakeBrowser()
+
+        async def fake_sign_in(*_args):
+            return {
+                "login_confirmed": True,
+                "home_page_status": 200,
+                "final_path": sri_browser.HOME_PATH,
+                "login_form_present": False,
+            }
+
+        with (
+            patch.object(sri_browser, "async_playwright", return_value=FakePlaywrightManager()),
+            patch.object(sri_browser, "_start_browser", fake_start_browser),
+            patch.object(sri_browser, "_sign_in", fake_sign_in),
+        ):
+            with self.assertRaisesRegex(
+                SRIClientError,
+                r"SRI browser query failed during opening invoice query page "
+                r"\(Error\)\. Cleanup also failed \(.+\)\.",
+            ) as error:
+                await sri_browser.diagnose_sri_query_with_browser(
+                    "private-user",
+                    "private-password",
+                    date(2026, 9, 1),
+                    date(2026, 9, 26),
+                )
+
+        self.assertNotIn("private browser detail", str(error.exception))
+        self.assertNotIn("private cleanup detail", str(error.exception))
+        self.assertNotIn("private-user", str(error.exception))
+        self.assertNotIn("private-password", str(error.exception))
+
     async def test_login_page_connectivity_probe_reports_only_safe_metadata(self):
         async def handler(_request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, text=LOGIN_HTML, headers={"Content-Type": "text/html"})

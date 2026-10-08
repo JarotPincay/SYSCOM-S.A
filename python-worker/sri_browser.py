@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -174,9 +175,11 @@ async def diagnose_sri_query_with_browser(
 ) -> dict[str, Any]:
     browser = None
     playwright = None
+    stage = "browser startup"
     try:
         playwright, browser = await _start_browser()
         page = await browser.new_page()
+        stage = "SRI login"
         login_result = await _sign_in(page, username, password)
         if not login_result["login_confirmed"]:
             return {
@@ -187,6 +190,7 @@ async def diagnose_sri_query_with_browser(
                 "query_performed": False,
             }
 
+        stage = "opening invoice query page"
         await page.goto(SEARCH_URL, wait_until="domcontentloaded", timeout=30000)
         current_url = urlparse(page.url)
         if (
@@ -195,6 +199,7 @@ async def diagnose_sri_query_with_browser(
         ):
             raise SRIClientError("SRI browser did not open the invoice query page.")
 
+        stage = "filling query filters"
         await page.locator('[name="form:tabView:clnFechaInicio_input"]').fill(
             start_date.strftime("%d/%m/%Y"),
             timeout=10000,
@@ -208,6 +213,7 @@ async def diagnose_sri_query_with_browser(
             timeout=10000,
         )
 
+        stage = "submitting invoice query"
         try:
             async with page.expect_response(
                 lambda response: (
@@ -226,6 +232,7 @@ async def diagnose_sri_query_with_browser(
             raise SRIClientError(
                 f"SRI browser query failed (HTTP {search_response.status})."
             )
+        stage = "waiting for invoice results"
         await search_response.finished()
         await page.wait_for_function(
             "() => !window.PrimeFaces?.ajax?.Queue "
@@ -233,6 +240,7 @@ async def diagnose_sri_query_with_browser(
             "|| window.PrimeFaces.ajax.Queue.isEmpty()",
             timeout=15000,
         )
+        stage = "reading visible invoice table"
         table = page.locator(TABLE_SELECTOR)
         await table.wait_for(state="attached", timeout=15000)
         rows = await table.locator("tbody tr").all()
@@ -279,19 +287,30 @@ async def diagnose_sri_query_with_browser(
         raise
     except PlaywrightError as error:
         raise SRIClientError(
-            f"SRI browser query failed ({_safe_network_error_summary(error)})."
+            f"SRI browser query failed during {stage} "
+            f"({_safe_network_error_summary(error)})."
         ) from None
     finally:
-        cleanup_error = None
+        active_error = sys.exc_info()[1]
+        cleanup_errors: list[PlaywrightError] = []
         if browser is not None:
             try:
                 await browser.close()
             except PlaywrightError as error:
-                cleanup_error = error
+                cleanup_errors.append(error)
         if playwright is not None:
-            await playwright.stop()
-        if cleanup_error is not None:
+            try:
+                await playwright.stop()
+            except PlaywrightError as error:
+                cleanup_errors.append(error)
+        if cleanup_errors:
+            cleanup_summary = " -> ".join(
+                _safe_network_error_summary(error) for error in cleanup_errors
+            )
+            if active_error is not None:
+                raise SRIClientError(
+                    f"{active_error} Cleanup also failed ({cleanup_summary})."
+                ) from None
             raise SRIClientError(
-                f"SRI browser diagnostic cleanup failed "
-                f"({_safe_network_error_summary(cleanup_error)})."
+                f"SRI browser diagnostic cleanup failed ({cleanup_summary})."
             ) from None
