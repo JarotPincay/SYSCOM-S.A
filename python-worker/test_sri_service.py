@@ -691,6 +691,108 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private-user", str(error.exception))
         self.assertNotIn("private-password", str(error.exception))
 
+    async def test_playwright_query_identifies_each_filter_that_times_out(self):
+        filter_cases = (
+            (
+                '[name="form:tabView:clnFechaInicio_input"]',
+                "filling invoice start date",
+                "fill",
+            ),
+            (
+                '[name="form:tabView:j_idt32_input"]',
+                "filling invoice end date",
+                "fill",
+            ),
+            (
+                '[name="form:tabView:j_idt34_input"]',
+                "selecting invoice document type",
+                "select_option",
+            ),
+        )
+
+        for failing_selector, expected_stage, failing_action in filter_cases:
+            with self.subTest(stage=expected_stage):
+                class FakeLocator:
+                    def __init__(self, selector):
+                        self.selector = selector
+
+                    async def fill(self, *_args, **_kwargs):
+                        if (
+                            self.selector == failing_selector
+                            and failing_action == "fill"
+                        ):
+                            raise sri_browser.PlaywrightTimeoutError(
+                                "private filter detail"
+                            )
+
+                    async def select_option(self, **_kwargs):
+                        if (
+                            self.selector == failing_selector
+                            and failing_action == "select_option"
+                        ):
+                            raise sri_browser.PlaywrightTimeoutError(
+                                "private filter detail"
+                            )
+
+                class FakePage:
+                    url = sri_browser.SEARCH_URL
+
+                    async def goto(self, *_args, **_kwargs):
+                        return None
+
+                    def locator(self, selector):
+                        self.last_selector = selector
+                        return FakeLocator(selector)
+
+                class FakeBrowser:
+                    async def new_page(self):
+                        self.page = FakePage()
+                        return self.page
+
+                    async def close(self):
+                        return None
+
+                class FakePlaywright:
+                    async def stop(self):
+                        return None
+
+                class FakePlaywrightManager:
+                    async def start(self):
+                        return FakePlaywright()
+
+                async def fake_start_browser():
+                    return FakePlaywright(), FakeBrowser()
+
+                async def fake_sign_in(*_args):
+                    return {
+                        "login_confirmed": True,
+                        "home_page_status": 200,
+                        "final_path": sri_browser.HOME_PATH,
+                        "login_form_present": False,
+                    }
+
+                with (
+                    patch.object(
+                        sri_browser,
+                        "async_playwright",
+                        return_value=FakePlaywrightManager(),
+                    ),
+                    patch.object(sri_browser, "_start_browser", fake_start_browser),
+                    patch.object(sri_browser, "_sign_in", fake_sign_in),
+                ):
+                    with self.assertRaises(SRIClientError) as error:
+                        await sri_browser.diagnose_sri_query_with_browser(
+                            "private-user",
+                            "private-password",
+                            date(2026, 9, 1),
+                            date(2026, 9, 26),
+                        )
+
+                self.assertIn(f"during {expected_stage}", str(error.exception))
+                self.assertNotIn("private filter detail", str(error.exception))
+                self.assertNotIn("private-user", str(error.exception))
+                self.assertNotIn("private-password", str(error.exception))
+
     async def test_login_page_connectivity_probe_reports_only_safe_metadata(self):
         async def handler(_request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, text=LOGIN_HTML, headers={"Content-Type": "text/html"})

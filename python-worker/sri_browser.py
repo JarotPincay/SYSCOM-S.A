@@ -199,15 +199,17 @@ async def diagnose_sri_query_with_browser(
         ):
             raise SRIClientError("SRI browser did not open the invoice query page.")
 
-        stage = "filling query filters"
+        stage = "filling invoice start date"
         await page.locator('[name="form:tabView:clnFechaInicio_input"]').fill(
             start_date.strftime("%d/%m/%Y"),
             timeout=10000,
         )
+        stage = "filling invoice end date"
         await page.locator('[name="form:tabView:j_idt32_input"]').fill(
             end_date.strftime("%d/%m/%Y"),
             timeout=10000,
         )
+        stage = "selecting invoice document type"
         await page.locator('[name="form:tabView:j_idt34_input"]').select_option(
             label="FACTURA",
             timeout=10000,
