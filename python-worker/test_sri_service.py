@@ -12,8 +12,10 @@ from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 
 import service
+import sri_browser
 from service import ConsultationRequest, resolve_period
 from sri_client import InvoiceRecord, SRIClientError, SRIInvoiceClient
+from sri_browser import diagnose_sri_login_with_browser
 
 
 LOGIN_HTML = """
@@ -195,6 +197,54 @@ class HealthEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["home_page_reached"])
         self.assertFalse(response.json()["login_form_present"])
+        self.assertEqual(calls, [("private-sri-user", "private-sri-password")])
+        self.assertNotIn("private-sri-user", response.text)
+        self.assertNotIn("private-sri-password", response.text)
+
+    async def test_playwright_login_diagnostic_requires_auth_and_returns_only_safe_result(self):
+        calls = []
+
+        async def fake_browser_login(username, password):
+            calls.append((username, password))
+            return {
+                "login_confirmed": True,
+                "home_page_status": 200,
+                "final_path": "/portal-facturadorsri-internet/pages/inicio.html",
+                "login_form_present": False,
+            }
+
+        payload = {
+            "username": "private-sri-user",
+            "password": "private-sri-password",
+        }
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=service.app),
+            base_url="http://test",
+        ) as client:
+            unauthorized = await client.post(
+                "/api/sri/diagnostics/login/playwright",
+                json=payload,
+            )
+            self.assertEqual(unauthorized.status_code, 401)
+
+            service.app.dependency_overrides[service.validate_supabase_token] = lambda: {
+                "id": "test-user"
+            }
+            try:
+                with patch.object(
+                    service,
+                    "diagnose_sri_login_with_browser",
+                    fake_browser_login,
+                ):
+                    response = await client.post(
+                        "/api/sri/diagnostics/login/playwright",
+                        json=payload,
+                    )
+            finally:
+                service.app.dependency_overrides.pop(service.validate_supabase_token, None)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["login_confirmed"])
         self.assertEqual(calls, [("private-sri-user", "private-sri-password")])
         self.assertNotIn("private-sri-user", response.text)
         self.assertNotIn("private-sri-password", response.text)
@@ -393,6 +443,110 @@ class ConsultationPersistenceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SRIClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_playwright_login_diagnostic_uses_browser_session_and_returns_safe_metadata(self):
+        browser_closed = False
+        submitted_values = {}
+        response_handlers = []
+        home_path = "/portal-facturadorsri-internet/pages/inicio.html"
+
+        class FakePage:
+            url = "https://facturadorsri.sri.gob.ec/portal-facturadorsri-internet/login.html"
+
+            def on(self, event, callback):
+                self.assert_event = event
+                response_handlers.append(callback)
+
+            async def goto(self, _url, **_kwargs):
+                return None
+
+            def locator(self, selector):
+                page = self
+
+                class FakeLocator:
+                    @property
+                    def first(self):
+                        return self
+
+                    async def fill(self, value, **_kwargs):
+                        submitted_values[selector] = value
+
+                    async def click(self, **_kwargs):
+                        page.url = (
+                            "https://facturadorsri.sri.gob.ec" + home_path
+                        )
+                        response = type(
+                            "FakeResponse",
+                            (),
+                            {
+                                "url": page.url,
+                                "status": 200,
+                                "request": type(
+                                    "FakeRequest",
+                                    (),
+                                    {"resource_type": "document"},
+                                )(),
+                            },
+                        )()
+                        for callback in response_handlers:
+                            callback(response)
+
+                    async def count(self):
+                        return 0
+
+                return FakeLocator()
+
+            async def wait_for_url(self, predicate, **_kwargs):
+                if not predicate(self.url):
+                    raise AssertionError("Browser did not reach the SRI home page.")
+
+        class FakeBrowser:
+            async def new_page(self):
+                return FakePage()
+
+            async def close(self):
+                nonlocal browser_closed
+                browser_closed = True
+
+        class FakeChromium:
+            async def launch(self, **kwargs):
+                self.launch_options = kwargs
+                return FakeBrowser()
+
+        class FakePlaywright:
+            chromium = FakeChromium()
+
+        class FakePlaywrightManager:
+            async def __aenter__(self):
+                return FakePlaywright()
+
+            async def __aexit__(self, *_args):
+                return None
+
+        with patch.object(
+            sri_browser,
+            "async_playwright",
+            return_value=FakePlaywrightManager(),
+        ):
+            result = await diagnose_sri_login_with_browser(
+                "private-sri-user",
+                "private-sri-password",
+            )
+
+        self.assertTrue(result["login_confirmed"])
+        self.assertEqual(result["home_page_status"], 200)
+        self.assertEqual(result["final_path"], home_path)
+        self.assertFalse(result["login_form_present"])
+        self.assertEqual(
+            submitted_values,
+            {
+                sri_browser.USERNAME_SELECTOR: "private-sri-user",
+                sri_browser.PASSWORD_SELECTOR: "private-sri-password",
+            },
+        )
+        self.assertTrue(browser_closed)
+        self.assertNotIn("private-sri-user", str(result))
+        self.assertNotIn("private-sri-password", str(result))
+
     async def test_login_page_connectivity_probe_reports_only_safe_metadata(self):
         async def handler(_request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, text=LOGIN_HTML, headers={"Content-Type": "text/html"})

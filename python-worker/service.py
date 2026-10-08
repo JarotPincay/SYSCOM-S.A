@@ -31,6 +31,11 @@ try:
 except ImportError:
     from .sri_client import InvoiceRecord, SRIClientError, SRIInvoiceClient
 
+try:
+    from sri_browser import diagnose_sri_login_with_browser
+except ImportError:
+    from .sri_browser import diagnose_sri_login_with_browser
+
 logger = logging.getLogger("sri_service")
 ECUADOR_TZ = ZoneInfo("America/Guayaquil")
 security = HTTPBearer(auto_error=False)
@@ -252,6 +257,17 @@ async def diagnose_sri_login(
             return await sri.diagnose_login(request.username, request.password)
         except SRIClientError as error:
             raise HTTPException(status_code=502, detail=str(error)) from None
+
+
+@app.post("/api/sri/diagnostics/login/playwright")
+async def diagnose_sri_login_with_playwright(
+    request: SRILoginDiagnosticRequest,
+    _user: dict = Depends(validate_supabase_token),
+) -> dict:
+    try:
+        return await diagnose_sri_login_with_browser(request.username, request.password)
+    except SRIClientError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from None
 
 
 def _supabase_headers(access_token: str, prefer: str | None = None) -> dict[str, str]:
