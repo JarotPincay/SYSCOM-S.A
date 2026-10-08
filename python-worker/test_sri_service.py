@@ -712,6 +712,8 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
 
         for failing_selector, expected_stage, failing_action in filter_cases:
             with self.subTest(stage=expected_stage):
+                selected_options = []
+
                 class FakeLocator:
                     def __init__(self, selector):
                         self.selector = selector
@@ -725,7 +727,8 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
                                 "private filter detail"
                             )
 
-                    async def select_option(self, **_kwargs):
+                    async def select_option(self, **kwargs):
+                        selected_options.append(kwargs)
                         if (
                             self.selector == failing_selector
                             and failing_action == "select_option"
@@ -792,6 +795,11 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("private filter detail", str(error.exception))
                 self.assertNotIn("private-user", str(error.exception))
                 self.assertNotIn("private-password", str(error.exception))
+                if expected_stage == "selecting invoice document type":
+                    self.assertEqual(
+                        selected_options,
+                        [{"value": "FACTURA", "timeout": 10000}],
+                    )
 
     async def test_login_page_connectivity_probe_reports_only_safe_metadata(self):
         async def handler(_request: httpx.Request) -> httpx.Response:

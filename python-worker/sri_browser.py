@@ -211,7 +211,7 @@ async def diagnose_sri_query_with_browser(
         )
         stage = "selecting invoice document type"
         await page.locator('[name="form:tabView:j_idt34_input"]').select_option(
-            label="FACTURA",
+            value="FACTURA",
             timeout=10000,
         )
 
