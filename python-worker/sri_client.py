@@ -189,6 +189,26 @@ def _find_update(root: ElementTree.Element, update_id: str) -> str | None:
     return None
 
 
+def _safe_network_error_summary(error: BaseException) -> str:
+    error_types: list[str] = []
+    error_numbers: list[int] = []
+    current: BaseException | None = error
+    seen: set[int] = set()
+
+    while current is not None and id(current) not in seen and len(error_types) < 4:
+        seen.add(id(current))
+        error_types.append(type(current).__name__)
+        error_number = getattr(current, "errno", None)
+        if isinstance(error_number, int) and not isinstance(error_number, bool):
+            error_numbers.append(error_number)
+        current = current.__cause__ or current.__context__
+
+    summary = " -> ".join(error_types)
+    if error_numbers:
+        summary += f"; errno={error_numbers[-1]}"
+    return summary
+
+
 class SRIInvoiceClient:
     """A one-operation SRI session. Cookies and ViewState live only in memory."""
 
@@ -392,14 +412,14 @@ class SRIInvoiceClient:
                 f"SRI {page_name} request timed out ({error_type})."
             ) from None
         except httpx.RequestError as error:
-            error_type = type(error).__name__
+            error_summary = _safe_network_error_summary(error)
             logger.warning(
                 "SRI %s request failed due to a network error (%s).",
                 page_name,
-                error_type,
+                error_summary,
             )
             raise SRIClientError(
-                f"SRI {page_name} request failed due to a network error ({error_type})."
+                f"SRI {page_name} request failed due to a network error ({error_summary})."
             ) from None
         except httpx.HTTPError:
             logger.warning("SRI %s request failed due to an HTTP client error.", page_name)

@@ -512,6 +512,30 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private-user", str(error.exception))
         self.assertNotIn("private-password", str(error.exception))
 
+    async def test_login_reports_safe_network_cause_without_exception_message(self):
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path.endswith("login.html"):
+                return httpx.Response(200, text=LOGIN_HTML)
+            if request.method == "POST":
+                return httpx.Response(200, text=LOGIN_RESPONSE)
+            raise httpx.ConnectError(
+                "private host and connection details",
+                request=request,
+            ) from OSError(111, "private socket details")
+
+        async with SRIInvoiceClient(transport=httpx.MockTransport(handler)) as client:
+            with self.assertRaisesRegex(
+                SRIClientError,
+                r"SRI home page request failed due to a network error "
+                r"\(ConnectError -> OSError; errno=111\)\.",
+            ) as error:
+                await client.diagnose_login("private-user", "private-password")
+
+        self.assertNotIn("private host", str(error.exception))
+        self.assertNotIn("private socket details", str(error.exception))
+        self.assertNotIn("private-user", str(error.exception))
+        self.assertNotIn("private-password", str(error.exception))
+
     async def test_login_diagnostic_stops_at_home_page_and_returns_safe_metadata(self):
         requests: list[httpx.Request] = []
 
