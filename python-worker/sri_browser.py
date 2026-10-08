@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
@@ -51,9 +52,12 @@ def _parse_total(value: str) -> Decimal:
 
 
 def _parse_invoice_date(value: str) -> date:
+    match = re.search(r"(?<!\d)(?:\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2})(?!\d)", value)
+    if match is None:
+        raise SRIClientError("SRI browser query returned an invalid visible date.")
     for date_format in ("%d/%m/%Y", "%Y-%m-%d"):
         try:
-            return datetime.strptime(value.strip(), date_format).date()
+            return datetime.strptime(match.group(), date_format).date()
         except ValueError:
             continue
     raise SRIClientError("SRI browser query returned an invalid visible date.")
