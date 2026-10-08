@@ -33,7 +33,11 @@ SEARCH_SUBMIT_SELECTOR = '[name="form:tabView:j_idt37"]'
 
 
 def _parse_total(value: str) -> Decimal:
-    normalized = value.strip().replace(" ", "").replace("$", "")
+    normalized = re.sub(r"\bUSD\b", "", value, flags=re.IGNORECASE)
+    normalized = normalized.replace("US$", "").replace("$", "")
+    normalized = "".join(normalized.split())
+    if re.fullmatch(r"[+-]?\d[\d.,]*", normalized) is None:
+        raise SRIClientError("SRI browser query returned an invalid visible total.")
     if "," in normalized and "." in normalized:
         decimal_separator = "," if normalized.rfind(",") > normalized.rfind(".") else "."
         thousands_separator = "." if decimal_separator == "," else ","

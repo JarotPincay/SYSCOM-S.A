@@ -550,6 +550,22 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(total, Decimal("12.50"))
         self.assertEqual(monthly, {"2026-09": Decimal("12.50")})
 
+    def test_browser_query_aggregation_accepts_currency_and_locale_formats(self):
+        rows = [
+            ["01/09/2026", "FACTURA", "number-1", "ruc-1", "Name", "key", "USD 1.234,56"],
+            ["02/09/2026", "FACTURA", "number-2", "ruc-2", "Name", "key", "1,25 USD"],
+        ]
+
+        count, total, monthly = _aggregate_visible_rows(
+            rows,
+            date(2026, 9, 1),
+            date(2026, 9, 30),
+        )
+
+        self.assertEqual(count, 2)
+        self.assertEqual(total, Decimal("1235.81"))
+        self.assertEqual(monthly, {"2026-09": Decimal("1235.81")})
+
     async def test_playwright_login_diagnostic_uses_browser_session_and_returns_safe_metadata(self):
         browser_closed = False
         submitted_values = {}
