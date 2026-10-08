@@ -670,6 +670,92 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private-sri-user", str(result))
         self.assertNotIn("private-sri-password", str(result))
 
+    async def test_playwright_login_failure_returns_safe_status_indicators(self):
+        response_handlers = []
+
+        class FakePage:
+            url = sri_browser.LOGIN_URL
+
+            def on(self, event, callback):
+                if event != "response":
+                    raise AssertionError("Unexpected browser event.")
+                response_handlers.append(callback)
+
+            async def goto(self, *_args, **_kwargs):
+                return None
+
+            def locator(self, selector):
+                page = self
+
+                class FakeLocator:
+                    @property
+                    def first(self):
+                        return self
+
+                    async def fill(self, *_args, **_kwargs):
+                        return None
+
+                    async def click(self, **_kwargs):
+                        response = type(
+                            "FakeResponse",
+                            (),
+                            {
+                                "url": sri_browser.LOGIN_URL,
+                                "status": 200,
+                                "request": type(
+                                    "FakeRequest",
+                                    (),
+                                    {"method": "POST", "resource_type": "xhr"},
+                                )(),
+                            },
+                        )()
+                        for callback in response_handlers:
+                            callback(response)
+
+                    async def count(self):
+                        return {
+                            sri_browser.LOGIN_FORM_SELECTOR: 1,
+                            sri_browser.LOGIN_ERROR_SELECTOR: 1,
+                            sri_browser.CAPTCHA_SELECTOR: 0,
+                        }.get(selector, 0)
+
+                return FakeLocator()
+
+            async def wait_for_url(self, predicate, **_kwargs):
+                if not predicate(self.url):
+                    raise sri_browser.PlaywrightTimeoutError("private wait detail")
+
+        class FakeBrowser:
+            async def new_page(self):
+                return FakePage()
+
+            async def close(self):
+                return None
+
+        class FakePlaywright:
+            async def stop(self):
+                return None
+
+        async def fake_start_browser():
+            return FakePlaywright(), FakeBrowser()
+
+        with patch.object(sri_browser, "_start_browser", fake_start_browser):
+            result = await sri_browser.diagnose_sri_login_with_browser(
+                "private-user",
+                "private-password",
+            )
+
+        self.assertFalse(result["login_confirmed"])
+        self.assertIsNone(result["home_page_status"])
+        self.assertEqual(result["final_path"], sri_browser.LOGIN_PATH)
+        self.assertTrue(result["login_form_present"])
+        self.assertEqual(result["login_submit_status"], 200)
+        self.assertTrue(result["login_error_present"])
+        self.assertFalse(result["captcha_present"])
+        self.assertNotIn("private wait detail", str(result))
+        self.assertNotIn("private-user", str(result))
+        self.assertNotIn("private-password", str(result))
+
     async def test_playwright_query_reports_failed_stage_without_browser_error_text(self):
         class FakePage:
             async def goto(self, *_args, **_kwargs):
@@ -699,6 +785,9 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
                 "home_page_status": 200,
                 "final_path": sri_browser.HOME_PATH,
                 "login_form_present": False,
+                "login_submit_status": 200,
+                "login_error_present": False,
+                "captcha_present": False,
             }
 
         with (
@@ -804,6 +893,9 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
                         "home_page_status": 200,
                         "final_path": sri_browser.HOME_PATH,
                         "login_form_present": False,
+                        "login_submit_status": 200,
+                        "login_error_present": False,
+                        "captcha_present": False,
                     }
 
                 with (

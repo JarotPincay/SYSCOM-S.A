@@ -19,9 +19,15 @@ except ImportError:
     from .sri_client import LOGIN_URL, SEARCH_URL, SRIClientError, _safe_network_error_summary
 
 BASE_PATH = "/portal-facturadorsri-internet"
+LOGIN_PATH = f"{BASE_PATH}/login.html"
 HOME_PATH = f"{BASE_PATH}/pages/inicio.html"
 SEARCH_PATH = f"{BASE_PATH}/pages/consultas/consultaComprobantesElectronicos.html"
 LOGIN_FORM_SELECTOR = "form#loginForm"
+LOGIN_ERROR_SELECTOR = ".ui-messages-error, .ui-message-error, [role='alert']"
+CAPTCHA_SELECTOR = (
+    'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], '
+    '[id*="captcha"], [class*="captcha"]'
+)
 USERNAME_SELECTOR = f'{LOGIN_FORM_SELECTOR} input[name="loginForm:nombreusuario"]'
 PASSWORD_SELECTOR = f'{LOGIN_FORM_SELECTOR} input[name="loginForm:passwordInput"]'
 SUBMIT_SELECTOR = (
@@ -104,13 +110,21 @@ async def _start_browser():
 
 async def _sign_in(page: Any, username: str, password: str) -> dict[str, Any]:
     home_statuses: list[int] = []
+    login_submit_statuses: list[int] = []
 
     def capture_home_status(response: Any) -> None:
         parsed = urlparse(response.url)
+        request = response.request
+        if (
+            parsed.hostname == "facturadorsri.sri.gob.ec"
+            and parsed.path == LOGIN_PATH
+            and getattr(request, "method", "") == "POST"
+        ):
+            login_submit_statuses.append(response.status)
         if (
             parsed.hostname == "facturadorsri.sri.gob.ec"
             and parsed.path == HOME_PATH
-            and response.request.resource_type == "document"
+            and getattr(request, "resource_type", "") == "document"
         ):
             home_statuses.append(response.status)
 
@@ -133,6 +147,8 @@ async def _sign_in(page: Any, username: str, password: str) -> dict[str, Any]:
 
     final_url = urlparse(page.url)
     login_form_present = await page.locator(LOGIN_FORM_SELECTOR).count() > 0
+    login_error_present = await page.locator(LOGIN_ERROR_SELECTOR).count() > 0
+    captcha_present = await page.locator(CAPTCHA_SELECTOR).count() > 0
     home_page_reached = (
         final_url.hostname == "facturadorsri.sri.gob.ec"
         and final_url.path == HOME_PATH
@@ -145,6 +161,11 @@ async def _sign_in(page: Any, username: str, password: str) -> dict[str, Any]:
         "home_page_status": home_statuses[-1] if home_statuses else None,
         "final_path": final_url.path,
         "login_form_present": login_form_present,
+        "login_submit_status": (
+            login_submit_statuses[-1] if login_submit_statuses else None
+        ),
+        "login_error_present": login_error_present,
+        "captcha_present": captcha_present,
     }
 
 
@@ -195,6 +216,9 @@ async def diagnose_sri_query_with_browser(
                 "home_page_status": login_result["home_page_status"],
                 "final_path": login_result["final_path"],
                 "login_form_present": login_result["login_form_present"],
+                "login_submit_status": login_result["login_submit_status"],
+                "login_error_present": login_result["login_error_present"],
+                "captcha_present": login_result["captcha_present"],
                 "query_performed": False,
             }
 
