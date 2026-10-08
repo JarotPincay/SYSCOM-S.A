@@ -15,7 +15,7 @@ import service
 import sri_browser
 from service import ConsultationRequest, resolve_period
 from sri_client import InvoiceRecord, SRIClientError, SRIInvoiceClient
-from sri_browser import diagnose_sri_login_with_browser
+from sri_browser import _aggregate_visible_rows, diagnose_sri_login_with_browser
 
 
 LOGIN_HTML = """
@@ -249,6 +249,76 @@ class HealthEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private-sri-user", response.text)
         self.assertNotIn("private-sri-password", response.text)
 
+    async def test_playwright_query_diagnostic_is_authenticated_and_does_not_persist(self):
+        calls = []
+
+        async def fake_browser_query(username, password, start_date, end_date):
+            calls.append((username, password, start_date, end_date))
+            return {
+                "login_confirmed": True,
+                "query_performed": True,
+                "period_start": start_date.isoformat(),
+                "period_end": end_date.isoformat(),
+                "document_type": "FACTURA",
+                "visible_invoice_count": 2,
+                "visible_sales_total": "42.50",
+                "visible_monthly_totals": {"2026-09": "42.50"},
+                "pagination_present": True,
+                "more_pages_available": False,
+                "pagination_complete": False,
+            }
+
+        payload = {
+            "username": "private-sri-user",
+            "password": "private-sri-password",
+            "period": "custom",
+            "start_date": "2026-09-01",
+            "end_date": "2026-09-26",
+        }
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=service.app),
+            base_url="http://test",
+        ) as client:
+            unauthorized = await client.post(
+                "/api/sri/diagnostics/query/playwright",
+                json=payload,
+            )
+            self.assertEqual(unauthorized.status_code, 401)
+
+            service.app.dependency_overrides[service.validate_supabase_token] = lambda: {
+                "id": "test-user"
+            }
+            try:
+                with patch.object(
+                    service,
+                    "diagnose_sri_query_with_browser",
+                    fake_browser_query,
+                ):
+                    response = await client.post(
+                        "/api/sri/diagnostics/query/playwright",
+                        json=payload,
+                    )
+            finally:
+                service.app.dependency_overrides.pop(service.validate_supabase_token, None)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["visible_sales_total"], "42.50")
+        self.assertFalse(response.json()["pagination_complete"])
+        self.assertEqual(
+            calls,
+            [
+                (
+                    "private-sri-user",
+                    "private-sri-password",
+                    date(2026, 9, 1),
+                    date(2026, 9, 26),
+                )
+            ],
+        )
+        self.assertNotIn("private-sri-user", response.text)
+        self.assertNotIn("private-sri-password", response.text)
+        self.assertNotIn("access_key", response.text)
+
 
 class SupabaseAuthTests(unittest.IsolatedAsyncioTestCase):
     async def test_access_token_is_validated_with_supabase_user_endpoint(self):
@@ -443,6 +513,27 @@ class ConsultationPersistenceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SRIClientTests(unittest.IsolatedAsyncioTestCase):
+    def test_browser_query_aggregation_returns_only_period_totals(self):
+        rows = [
+            ["01/09/2026", "FACTURA", "private-number", "private-ruc", "Private Name",
+             "private-access-key", "$1,234.50"],
+            ["26/09/2026", "FACTURA", "another-number", "another-ruc", "Another Name",
+             "another-key", "10,25"],
+            ["27/09/2026", "FACTURA", "outside-range", "ruc", "Name", "key", "500.00"],
+            ["invalid-row"],
+        ]
+
+        count, total, monthly = _aggregate_visible_rows(
+            rows,
+            date(2026, 9, 1),
+            date(2026, 9, 26),
+        )
+
+        self.assertEqual(count, 2)
+        self.assertEqual(total, Decimal("1244.75"))
+        self.assertEqual(monthly, {"2026-09": Decimal("1244.75")})
+        self.assertNotIn("private-access-key", str((count, total, monthly)))
+
     async def test_playwright_login_diagnostic_uses_browser_session_and_returns_safe_metadata(self):
         browser_closed = False
         submitted_values = {}
@@ -515,12 +606,12 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
         class FakePlaywright:
             chromium = FakeChromium()
 
-        class FakePlaywrightManager:
-            async def __aenter__(self):
-                return FakePlaywright()
-
-            async def __aexit__(self, *_args):
+            async def stop(self):
                 return None
+
+        class FakePlaywrightManager:
+            async def start(self):
+                return FakePlaywright()
 
         with patch.object(
             sri_browser,

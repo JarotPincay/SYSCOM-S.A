@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlparse
 
@@ -10,12 +12,13 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 
 try:
-    from sri_client import LOGIN_URL, SRIClientError, _safe_network_error_summary
+    from sri_client import LOGIN_URL, SEARCH_URL, SRIClientError, _safe_network_error_summary
 except ImportError:
-    from .sri_client import LOGIN_URL, SRIClientError, _safe_network_error_summary
+    from .sri_client import LOGIN_URL, SEARCH_URL, SRIClientError, _safe_network_error_summary
 
 BASE_PATH = "/portal-facturadorsri-internet"
 HOME_PATH = f"{BASE_PATH}/pages/inicio.html"
+SEARCH_PATH = f"{BASE_PATH}/pages/consultas/consultaComprobantesElectronicos.html"
 LOGIN_FORM_SELECTOR = "form#loginForm"
 USERNAME_SELECTOR = f'{LOGIN_FORM_SELECTOR} input[name="loginForm:nombreusuario"]'
 PASSWORD_SELECTOR = f'{LOGIN_FORM_SELECTOR} input[name="loginForm:passwordInput"]'
@@ -23,70 +26,272 @@ SUBMIT_SELECTOR = (
     f"{LOGIN_FORM_SELECTOR} button[type='submit'], "
     f"{LOGIN_FORM_SELECTOR} input[type='submit']"
 )
+TABLE_SELECTOR = '[id="form:tabView:dataTableComprobantes"]'
+SEARCH_SUBMIT_SELECTOR = '[name="form:tabView:j_idt37"]'
+
+
+def _parse_total(value: str) -> Decimal:
+    normalized = value.strip().replace(" ", "").replace("$", "")
+    if "," in normalized and "." in normalized:
+        decimal_separator = "," if normalized.rfind(",") > normalized.rfind(".") else "."
+        thousands_separator = "." if decimal_separator == "," else ","
+        normalized = normalized.replace(thousands_separator, "")
+        if decimal_separator == ",":
+            normalized = normalized.replace(",", ".")
+    elif "," in normalized:
+        normalized = normalized.replace(",", ".")
+    try:
+        amount = Decimal(normalized)
+    except InvalidOperation:
+        raise SRIClientError("SRI browser query returned an invalid visible total.") from None
+    if not amount.is_finite():
+        raise SRIClientError("SRI browser query returned an invalid visible total.")
+    return amount
+
+
+def _parse_invoice_date(value: str) -> date:
+    for date_format in ("%d/%m/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(value.strip(), date_format).date()
+        except ValueError:
+            continue
+    raise SRIClientError("SRI browser query returned an invalid visible date.")
+
+
+def _aggregate_visible_rows(
+    rows: list[list[str]],
+    start_date: date,
+    end_date: date,
+) -> tuple[int, Decimal, dict[str, Decimal]]:
+    visible_count = 0
+    visible_total = Decimal("0")
+    monthly_totals: dict[str, Decimal] = {}
+    for cells in rows:
+        if len(cells) < 7:
+            continue
+        invoice_date = _parse_invoice_date(cells[0])
+        if not start_date <= invoice_date <= end_date:
+            continue
+        amount = _parse_total(cells[6])
+        visible_count += 1
+        visible_total += amount
+        month_key = invoice_date.strftime("%Y-%m")
+        monthly_totals[month_key] = monthly_totals.get(month_key, Decimal("0")) + amount
+    return visible_count, visible_total, monthly_totals
+
+
+async def _start_browser():
+    playwright = await async_playwright().start()
+    try:
+        browser = await playwright.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+        )
+    except PlaywrightError:
+        await playwright.stop()
+        raise
+    return playwright, browser
+
+
+async def _sign_in(page: Any, username: str, password: str) -> dict[str, Any]:
+    home_statuses: list[int] = []
+
+    def capture_home_status(response: Any) -> None:
+        parsed = urlparse(response.url)
+        if (
+            parsed.hostname == "facturadorsri.sri.gob.ec"
+            and parsed.path == HOME_PATH
+            and response.request.resource_type == "document"
+        ):
+            home_statuses.append(response.status)
+
+    page.on("response", capture_home_status)
+    await page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
+    await page.locator(USERNAME_SELECTOR).fill(username, timeout=10000)
+    await page.locator(PASSWORD_SELECTOR).fill(password, timeout=10000)
+    await page.locator(SUBMIT_SELECTOR).first.click(timeout=15000)
+
+    try:
+        await page.wait_for_url(
+            lambda current_url: (
+                urlparse(str(current_url)).hostname == "facturadorsri.sri.gob.ec"
+                and urlparse(str(current_url)).path == HOME_PATH
+            ),
+            timeout=20000,
+        )
+    except PlaywrightTimeoutError:
+        pass
+
+    final_url = urlparse(page.url)
+    login_form_present = await page.locator(LOGIN_FORM_SELECTOR).count() > 0
+    home_page_reached = (
+        final_url.hostname == "facturadorsri.sri.gob.ec"
+        and final_url.path == HOME_PATH
+        and bool(home_statuses)
+        and 200 <= home_statuses[-1] < 300
+        and not login_form_present
+    )
+    return {
+        "login_confirmed": home_page_reached,
+        "home_page_status": home_statuses[-1] if home_statuses else None,
+        "final_path": final_url.path,
+        "login_form_present": login_form_present,
+    }
 
 
 async def diagnose_sri_login_with_browser(username: str, password: str) -> dict[str, Any]:
     browser = None
+    playwright = None
     try:
-        async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch(
-                headless=True,
-                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
-            )
-            page = await browser.new_page()
-            home_statuses: list[int] = []
-
-            def capture_home_status(response: Any) -> None:
-                parsed = urlparse(response.url)
-                if (
-                    parsed.hostname == "facturadorsri.sri.gob.ec"
-                    and parsed.path == HOME_PATH
-                    and response.request.resource_type == "document"
-                ):
-                    home_statuses.append(response.status)
-
-            page.on("response", capture_home_status)
-            await page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
-            await page.locator(USERNAME_SELECTOR).fill(username, timeout=10000)
-            await page.locator(PASSWORD_SELECTOR).fill(password, timeout=10000)
-            await page.locator(SUBMIT_SELECTOR).first.click(timeout=15000)
-
-            try:
-                await page.wait_for_url(
-                    lambda current_url: (
-                        urlparse(str(current_url)).hostname == "facturadorsri.sri.gob.ec"
-                        and urlparse(str(current_url)).path == HOME_PATH
-                    ),
-                    timeout=20000,
-                )
-            except PlaywrightTimeoutError:
-                pass
-
-            final_url = urlparse(page.url)
-            login_form_present = await page.locator(LOGIN_FORM_SELECTOR).count() > 0
-            home_page_reached = (
-                final_url.hostname == "facturadorsri.sri.gob.ec"
-                and final_url.path == HOME_PATH
-                and bool(home_statuses)
-                and 200 <= home_statuses[-1] < 300
-                and not login_form_present
-            )
-            return {
-                "login_confirmed": home_page_reached,
-                "home_page_status": home_statuses[-1] if home_statuses else None,
-                "final_path": final_url.path,
-                "login_form_present": login_form_present,
-            }
+        playwright, browser = await _start_browser()
+        page = await browser.new_page()
+        return await _sign_in(page, username, password)
     except PlaywrightError as error:
         raise SRIClientError(
             f"SRI browser diagnostic failed ({_safe_network_error_summary(error)})."
         ) from None
     finally:
+        cleanup_error = None
         if browser is not None:
             try:
                 await browser.close()
             except PlaywrightError as error:
-                raise SRIClientError(
-                    f"SRI browser diagnostic cleanup failed "
-                    f"({_safe_network_error_summary(error)})."
-                ) from None
+                cleanup_error = error
+        if playwright is not None:
+            await playwright.stop()
+        if cleanup_error is not None:
+            raise SRIClientError(
+                f"SRI browser diagnostic cleanup failed "
+                f"({_safe_network_error_summary(cleanup_error)})."
+            ) from None
+
+
+async def diagnose_sri_query_with_browser(
+    username: str,
+    password: str,
+    start_date: date,
+    end_date: date,
+) -> dict[str, Any]:
+    browser = None
+    playwright = None
+    try:
+        playwright, browser = await _start_browser()
+        page = await browser.new_page()
+        login_result = await _sign_in(page, username, password)
+        if not login_result["login_confirmed"]:
+            return {
+                "login_confirmed": False,
+                "home_page_status": login_result["home_page_status"],
+                "final_path": login_result["final_path"],
+                "login_form_present": login_result["login_form_present"],
+                "query_performed": False,
+            }
+
+        await page.goto(SEARCH_URL, wait_until="domcontentloaded", timeout=30000)
+        current_url = urlparse(page.url)
+        if (
+            current_url.hostname != "facturadorsri.sri.gob.ec"
+            or current_url.path != SEARCH_PATH
+        ):
+            raise SRIClientError("SRI browser did not open the invoice query page.")
+
+        await page.locator('[name="form:tabView:clnFechaInicio_input"]').fill(
+            start_date.strftime("%d/%m/%Y"),
+            timeout=10000,
+        )
+        await page.locator('[name="form:tabView:j_idt32_input"]').fill(
+            end_date.strftime("%d/%m/%Y"),
+            timeout=10000,
+        )
+        await page.locator('[name="form:tabView:j_idt34_input"]').select_option(
+            label="FACTURA",
+            timeout=10000,
+        )
+
+        try:
+            async with page.expect_response(
+                lambda response: (
+                    urlparse(response.url).hostname == "facturadorsri.sri.gob.ec"
+                    and urlparse(response.url).path == SEARCH_PATH
+                    and response.request.method == "POST"
+                ),
+                timeout=30000,
+            ) as response_info:
+                await page.locator(SEARCH_SUBMIT_SELECTOR).click(timeout=10000)
+            search_response = await response_info.value
+        except PlaywrightTimeoutError:
+            raise SRIClientError("SRI browser query did not receive a response.") from None
+
+        if not search_response.ok:
+            raise SRIClientError(
+                f"SRI browser query failed (HTTP {search_response.status})."
+            )
+        await search_response.finished()
+        await page.wait_for_function(
+            "() => !window.PrimeFaces?.ajax?.Queue "
+            "|| typeof window.PrimeFaces.ajax.Queue.isEmpty !== 'function' "
+            "|| window.PrimeFaces.ajax.Queue.isEmpty()",
+            timeout=15000,
+        )
+        table = page.locator(TABLE_SELECTOR)
+        await table.wait_for(state="attached", timeout=15000)
+        rows = await table.locator("tbody tr").all()
+        row_values: list[list[str]] = []
+        for row in rows:
+            row_values.append(await row.locator("td").all_text_contents())
+        visible_count, visible_total, monthly_totals = _aggregate_visible_rows(
+            row_values,
+            start_date,
+            end_date,
+        )
+
+        paginator = page.locator(
+            '[id^="form:tabView:dataTableComprobantes_paginator"]'
+        ).first
+        pagination_present = await paginator.count() > 0
+        next_page = paginator.locator(".ui-paginator-next") if pagination_present else None
+        more_pages_available = False
+        if next_page is not None and await next_page.count() > 0:
+            next_classes = (await next_page.get_attribute("class")) or ""
+            aria_disabled = await next_page.get_attribute("aria-disabled")
+            more_pages_available = (
+                "ui-state-disabled" not in next_classes
+                and aria_disabled != "true"
+            )
+
+        return {
+            "login_confirmed": True,
+            "query_performed": True,
+            "period_start": start_date.isoformat(),
+            "period_end": end_date.isoformat(),
+            "document_type": "FACTURA",
+            "visible_invoice_count": visible_count,
+            "visible_sales_total": str(visible_total.quantize(Decimal("0.01"))),
+            "visible_monthly_totals": {
+                month: str(total.quantize(Decimal("0.01")))
+                for month, total in sorted(monthly_totals.items())
+            },
+            "pagination_present": pagination_present,
+            "more_pages_available": more_pages_available,
+            "pagination_complete": False,
+        }
+    except SRIClientError:
+        raise
+    except PlaywrightError as error:
+        raise SRIClientError(
+            f"SRI browser query failed ({_safe_network_error_summary(error)})."
+        ) from None
+    finally:
+        cleanup_error = None
+        if browser is not None:
+            try:
+                await browser.close()
+            except PlaywrightError as error:
+                cleanup_error = error
+        if playwright is not None:
+            await playwright.stop()
+        if cleanup_error is not None:
+            raise SRIClientError(
+                f"SRI browser diagnostic cleanup failed "
+                f"({_safe_network_error_summary(cleanup_error)})."
+            ) from None

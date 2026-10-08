@@ -53,6 +53,24 @@ the Railway service's network; using a browser does not change its public IP or
 network route. It does not search for invoices or persist SRI credentials,
 cookies, or page content. Chromium increases the service image and memory use.
 
+To test invoice retrieval with that browser session without persisting any
+results, call `POST /api/sri/diagnostics/query/playwright` with the same bearer
+token, SRI credentials, and period fields used by the consultation request.
+It returns only the visible-page invoice count, visible sales totals, and
+whether more pages appear to be available. It does not return invoice or
+customer details, download XML, or save a consultation. `pagination_complete`
+is always `false`; the totals are diagnostic and may cover only the currently
+visible page. For example, the current year to date can be requested with:
+
+```json
+{
+  "username": "SRI username",
+  "password": "SRI password",
+  "period": "year_to_date",
+  "year": 2026
+}
+```
+
 Supported periods are `month`, `semester`, `year_to_date`, and `custom` (`start_date`/`end_date` use ISO `YYYY-MM-DD`). Current/in-progress Ecuador calendar periods end yesterday; completed past periods use their full calendar boundaries. `year_to_date` is limited to the current Ecuador calendar year. The SRI query currently filters `FACTURA` only and the response always sets `pagination_complete` to `false`: only the visible first page is supported, and other document types and SRI pagination have not been established. Each visible invoice is downloaded sequentially using its observed row action and parsed by `parser.py`.
 
 Successful requests persist the original XML and parsed information, associate saved invoices with the consultation, and return `consulta_id`, visible-page `sales_total`, `monthly_totals`, invoice rows, `pagination_complete`, and `pagination_note`. Consultations are marked `parcial` until page traversal is implemented. Failed SRI logins are recorded as failed consultations without saving credentials. A visible-page total is not a complete tax report and must not be treated as a final tax calculation.

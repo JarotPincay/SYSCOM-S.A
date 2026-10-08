@@ -32,9 +32,15 @@ except ImportError:
     from .sri_client import InvoiceRecord, SRIClientError, SRIInvoiceClient
 
 try:
-    from sri_browser import diagnose_sri_login_with_browser
+    from sri_browser import (
+        diagnose_sri_login_with_browser,
+        diagnose_sri_query_with_browser,
+    )
 except ImportError:
-    from .sri_browser import diagnose_sri_login_with_browser
+    from .sri_browser import (
+        diagnose_sri_login_with_browser,
+        diagnose_sri_query_with_browser,
+    )
 
 logger = logging.getLogger("sri_service")
 ECUADOR_TZ = ZoneInfo("America/Guayaquil")
@@ -116,6 +122,35 @@ class SRILoginDiagnosticRequest(BaseModel):
 
     username: str = Field(min_length=1, max_length=200, repr=False)
     password: str = Field(min_length=1, max_length=500, repr=False)
+
+
+class SRIPlaywrightQueryRequest(SRILoginDiagnosticRequest):
+    period: Literal["month", "semester", "year_to_date", "custom"]
+    year: int | None = Field(default=None, ge=2000, le=2100)
+    month: int | None = Field(default=None, ge=1, le=12)
+    semester: int | None = Field(default=None, ge=1, le=2)
+    start_date: date | None = None
+    end_date: date | None = None
+
+    @model_validator(mode="after")
+    def validate_period_arguments(self) -> "SRIPlaywrightQueryRequest":
+        if self.period == "custom":
+            if self.start_date is None or self.end_date is None:
+                raise ValueError("custom period requires start_date and end_date")
+            if any(value is not None for value in (self.month, self.semester)):
+                raise ValueError("custom period does not accept month or semester")
+        else:
+            if self.start_date is not None or self.end_date is not None:
+                raise ValueError("start_date/end_date are only valid for custom period")
+            if self.period == "month" and self.semester is not None:
+                raise ValueError("month period does not accept semester")
+            if self.period == "semester" and self.month is not None:
+                raise ValueError("semester period does not accept month")
+            if self.period == "year_to_date" and any(
+                value is not None for value in (self.month, self.semester)
+            ):
+                raise ValueError("year_to_date does not accept month or semester")
+        return self
 
 
 class InvoiceResult(BaseModel):
@@ -266,6 +301,36 @@ async def diagnose_sri_login_with_playwright(
 ) -> dict:
     try:
         return await diagnose_sri_login_with_browser(request.username, request.password)
+    except SRIClientError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from None
+
+
+@app.post("/api/sri/diagnostics/query/playwright")
+async def diagnose_sri_query_with_playwright(
+    request: SRIPlaywrightQueryRequest,
+    _user: dict = Depends(validate_supabase_token),
+) -> dict:
+    consultation_request = ConsultationRequest(
+        username=request.username,
+        password=request.password,
+        period=request.period,
+        year=request.year,
+        month=request.month,
+        semester=request.semester,
+        start_date=request.start_date,
+        end_date=request.end_date,
+    )
+    try:
+        start, end = resolve_period(consultation_request)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from None
+    try:
+        return await diagnose_sri_query_with_browser(
+            request.username,
+            request.password,
+            start,
+            end,
+        )
     except SRIClientError as error:
         raise HTTPException(status_code=502, detail=str(error)) from None
 
