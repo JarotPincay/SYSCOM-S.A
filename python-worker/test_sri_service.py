@@ -715,8 +715,8 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
                     async def count(self):
                         return {
                             sri_browser.LOGIN_FORM_SELECTOR: 1,
-                            sri_browser.LOGIN_ERROR_SELECTOR: 1,
-                            sri_browser.CAPTCHA_SELECTOR: 0,
+                            f"{sri_browser.LOGIN_ERROR_SELECTOR}:visible": 0,
+                            f"{sri_browser.CAPTCHA_SELECTOR}:visible": 0,
                         }.get(selector, 0)
 
                 return FakeLocator()
@@ -750,11 +750,50 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["final_path"], sri_browser.LOGIN_PATH)
         self.assertTrue(result["login_form_present"])
         self.assertEqual(result["login_submit_status"], 200)
-        self.assertTrue(result["login_error_present"])
+        self.assertFalse(result["login_error_present"])
         self.assertFalse(result["captcha_present"])
         self.assertNotIn("private wait detail", str(result))
         self.assertNotIn("private-user", str(result))
         self.assertNotIn("private-password", str(result))
+
+    async def test_visible_status_indicators_ignore_hidden_elements(self):
+        visible_selectors = {
+            f"{sri_browser.LOGIN_ERROR_SELECTOR}:visible",
+            f"{sri_browser.CAPTCHA_SELECTOR}:visible",
+        }
+
+        class FakeLocator:
+            def __init__(self, selector):
+                self.selector = selector
+
+            async def count(self):
+                return int(self.selector in visible_selectors)
+
+        class FakePage:
+            def locator(self, selector):
+                return FakeLocator(selector)
+
+        page = FakePage()
+
+        self.assertTrue(
+            await sri_browser._has_visible_element(
+                page,
+                sri_browser.LOGIN_ERROR_SELECTOR,
+            )
+        )
+        self.assertTrue(
+            await sri_browser._has_visible_element(page, sri_browser.CAPTCHA_SELECTOR)
+        )
+        visible_selectors.clear()
+        self.assertFalse(
+            await sri_browser._has_visible_element(
+                page,
+                sri_browser.LOGIN_ERROR_SELECTOR,
+            )
+        )
+        self.assertFalse(
+            await sri_browser._has_visible_element(page, sri_browser.CAPTCHA_SELECTOR)
+        )
 
     async def test_playwright_query_reports_failed_stage_without_browser_error_text(self):
         class FakePage:

@@ -73,6 +73,10 @@ def _parse_invoice_date(value: str) -> date:
     raise SRIClientError("SRI browser query returned an invalid visible date.")
 
 
+async def _has_visible_element(page: Any, selector: str) -> bool:
+    return await page.locator(f"{selector}:visible").count() > 0
+
+
 def _aggregate_visible_rows(
     rows: list[list[str]],
     start_date: date,
@@ -147,8 +151,8 @@ async def _sign_in(page: Any, username: str, password: str) -> dict[str, Any]:
 
     final_url = urlparse(page.url)
     login_form_present = await page.locator(LOGIN_FORM_SELECTOR).count() > 0
-    login_error_present = await page.locator(LOGIN_ERROR_SELECTOR).count() > 0
-    captcha_present = await page.locator(CAPTCHA_SELECTOR).count() > 0
+    login_error_present = await _has_visible_element(page, LOGIN_ERROR_SELECTOR)
+    captcha_present = await _has_visible_element(page, CAPTCHA_SELECTOR)
     home_page_reached = (
         final_url.hostname == "facturadorsri.sri.gob.ec"
         and final_url.path == HOME_PATH
