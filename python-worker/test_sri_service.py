@@ -566,6 +566,26 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(total, Decimal("1235.81"))
         self.assertEqual(monthly, {"2026-09": Decimal("1235.81")})
 
+    def test_browser_query_invalid_total_reports_only_safe_cell_pattern(self):
+        private_value = "USD 2000,00 CLIENTE PRIVADO"
+        rows = [
+            ["01/09/2026", "FACTURA", "number", "ruc", "Name", "key", private_value],
+        ]
+
+        with self.assertRaisesRegex(
+            SRIClientError,
+            r"row=1, cell=7, cells=7, pattern='AAA ####,## AAAAAAA AAAAAAA'",
+        ) as error:
+            _aggregate_visible_rows(
+                rows,
+                date(2026, 9, 1),
+                date(2026, 9, 30),
+            )
+
+        self.assertNotIn(private_value, str(error.exception))
+        self.assertNotIn("CLIENTE", str(error.exception))
+        self.assertNotIn("2000", str(error.exception))
+
     async def test_playwright_login_diagnostic_uses_browser_session_and_returns_safe_metadata(self):
         browser_closed = False
         submitted_values = {}

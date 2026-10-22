@@ -61,6 +61,24 @@ def _parse_total(value: str) -> Decimal:
     return amount
 
 
+def _safe_value_pattern(value: str) -> str:
+    pattern = []
+    for character in value[:40]:
+        if character.isdigit():
+            pattern.append("#")
+        elif character.isalpha():
+            pattern.append("A")
+        elif character.isspace():
+            pattern.append(" ")
+        elif character in ".,$+-()":
+            pattern.append(character)
+        else:
+            pattern.append("?")
+    if len(value) > 40:
+        pattern.append("...")
+    return "".join(pattern)
+
+
 def _parse_invoice_date(value: str) -> date:
     match = re.search(r"(?<!\d)(?:\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2})(?!\d)", value)
     if match is None:
@@ -85,13 +103,20 @@ def _aggregate_visible_rows(
     visible_count = 0
     visible_total = Decimal("0")
     monthly_totals: dict[str, Decimal] = {}
-    for cells in rows:
+    for row_number, cells in enumerate(rows, start=1):
         if len(cells) < 7:
             continue
         invoice_date = _parse_invoice_date(cells[0])
         if not start_date <= invoice_date <= end_date:
             continue
-        amount = _parse_total(cells[6])
+        try:
+            amount = _parse_total(cells[6])
+        except SRIClientError:
+            raise SRIClientError(
+                "SRI browser query returned an invalid visible total "
+                f"(row={row_number}, cell=7, cells={len(cells)}, "
+                f"pattern={_safe_value_pattern(cells[6])!r})."
+            ) from None
         visible_count += 1
         visible_total += amount
         month_key = invoice_date.strftime("%Y-%m")
