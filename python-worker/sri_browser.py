@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
+from calendar import monthrange
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 import unicodedata
@@ -178,6 +179,159 @@ async def _read_visible_sales_summary(
         total_column_index=total_column_index,
         date_column_index=date_column_index,
     )
+
+
+def _month_ranges(start_date: date, end_date: date) -> list[tuple[date, date]]:
+    ranges = []
+    current = date(start_date.year, start_date.month, 1)
+    while current <= end_date:
+        month_end = date(current.year, current.month, monthrange(current.year, current.month)[1])
+        ranges.append((max(start_date, current), min(end_date, month_end)))
+        current = (
+            date(current.year + 1, 1, 1)
+            if current.month == 12
+            else date(current.year, current.month + 1, 1)
+        )
+    return ranges
+
+
+async def _query_visible_sales_period(
+    page: Any,
+    start_date: date,
+    end_date: date,
+) -> tuple[int, Decimal, dict[str, Decimal], bool, bool]:
+    month_label = start_date.strftime("%Y-%m")
+    stage = f"filling {month_label} invoice start date"
+    try:
+        await page.locator('[name="form:tabView:clnFechaInicio_input"]').fill(
+            start_date.strftime("%d/%m/%Y"),
+            timeout=10000,
+        )
+        stage = f"filling {month_label} invoice end date"
+        await page.locator('[name="form:tabView:j_idt32_input"]').fill(
+            end_date.strftime("%d/%m/%Y"),
+            timeout=10000,
+        )
+        stage = f"selecting {month_label} invoice document type"
+        await page.locator('[name="form:tabView:j_idt34_input"]').select_option(
+            value="FACTURA",
+            timeout=10000,
+        )
+
+        stage = f"submitting {month_label} invoice query"
+        try:
+            async with page.expect_response(
+                lambda response: (
+                    urlparse(response.url).hostname == "facturadorsri.sri.gob.ec"
+                    and urlparse(response.url).path == SEARCH_PATH
+                    and response.request.method == "POST"
+                ),
+                timeout=30000,
+            ) as response_info:
+                await page.locator(SEARCH_SUBMIT_SELECTOR).click(timeout=10000)
+            search_response = await response_info.value
+        except PlaywrightTimeoutError:
+            raise SRIClientError("SRI browser query did not receive a response.") from None
+
+        if not search_response.ok:
+            raise SRIClientError(
+                f"SRI browser query failed (HTTP {search_response.status})."
+            )
+        stage = f"waiting for {month_label} invoice results"
+        await search_response.finished()
+        await page.wait_for_function(
+            "() => !window.PrimeFaces?.ajax?.Queue "
+            "|| typeof window.PrimeFaces.ajax.Queue.isEmpty !== 'function' "
+            "|| window.PrimeFaces.ajax.Queue.isEmpty()",
+            timeout=15000,
+        )
+        stage = f"reading {month_label} invoice table"
+        table = page.locator(TABLE_SELECTOR)
+        await table.wait_for(state="attached", timeout=15000)
+        visible_count, visible_total, monthly_totals = await _read_visible_sales_summary(
+            table,
+            start_date,
+            end_date,
+        )
+
+        paginator = page.locator(
+            '[id^="form:tabView:dataTableComprobantes_paginator"]'
+        ).first
+        pagination_present = await paginator.count() > 0
+        next_page = paginator.locator(".ui-paginator-next") if pagination_present else None
+        more_pages_available = False
+        if next_page is not None and await next_page.count() > 0:
+            next_classes = (await next_page.get_attribute("class")) or ""
+            aria_disabled = await next_page.get_attribute("aria-disabled")
+            more_pages_available = (
+                "ui-state-disabled" not in next_classes
+                and aria_disabled != "true"
+            )
+        month_key = start_date.strftime("%Y-%m")
+        monthly_totals.setdefault(month_key, Decimal("0"))
+        return (
+            visible_count,
+            visible_total,
+            monthly_totals,
+            pagination_present,
+            more_pages_available,
+        )
+    except SRIClientError:
+        raise
+    except PlaywrightError as error:
+        raise SRIClientError(
+            f"SRI browser query failed during {stage} "
+            f"({_safe_network_error_summary(error)})."
+        ) from None
+
+
+async def _query_monthly_sales_totals(
+    page: Any,
+    start_date: date,
+    end_date: date,
+) -> tuple[int, Decimal, dict[str, Decimal], bool, bool]:
+    stage = "opening invoice query page"
+    try:
+        await page.goto(SEARCH_URL, wait_until="domcontentloaded", timeout=30000)
+        current_url = urlparse(page.url)
+        if (
+            current_url.hostname != "facturadorsri.sri.gob.ec"
+            or current_url.path != SEARCH_PATH
+        ):
+            raise SRIClientError("SRI browser did not open the invoice query page.")
+
+        visible_count = 0
+        visible_total = Decimal("0")
+        monthly_totals: dict[str, Decimal] = {}
+        pagination_present = False
+        more_pages_available = False
+        for month_start, month_end in _month_ranges(start_date, end_date):
+            (
+                month_count,
+                month_total,
+                month_totals,
+                month_pagination_present,
+                month_more_pages_available,
+            ) = await _query_visible_sales_period(page, month_start, month_end)
+            visible_count += month_count
+            visible_total += month_total
+            monthly_totals.update(month_totals)
+            pagination_present = pagination_present or month_pagination_present
+            more_pages_available = more_pages_available or month_more_pages_available
+        return (
+            visible_count,
+            visible_total,
+            monthly_totals,
+            pagination_present,
+            more_pages_available,
+        )
+    except SRIClientError:
+        raise
+    except PlaywrightError as error:
+        raise SRIClientError(
+            f"SRI browser query failed during {stage} "
+            f"({_safe_network_error_summary(error)})."
+        ) from None
 
 
 async def _has_visible_element(page: Any, selector: str) -> bool:
@@ -356,80 +510,17 @@ async def diagnose_sri_query_with_browser(
                 "query_performed": False,
             }
 
-        stage = "opening invoice query page"
-        await page.goto(SEARCH_URL, wait_until="domcontentloaded", timeout=30000)
-        current_url = urlparse(page.url)
-        if (
-            current_url.hostname != "facturadorsri.sri.gob.ec"
-            or current_url.path != SEARCH_PATH
-        ):
-            raise SRIClientError("SRI browser did not open the invoice query page.")
-
-        stage = "filling invoice start date"
-        await page.locator('[name="form:tabView:clnFechaInicio_input"]').fill(
-            start_date.strftime("%d/%m/%Y"),
-            timeout=10000,
-        )
-        stage = "filling invoice end date"
-        await page.locator('[name="form:tabView:j_idt32_input"]').fill(
-            end_date.strftime("%d/%m/%Y"),
-            timeout=10000,
-        )
-        stage = "selecting invoice document type"
-        await page.locator('[name="form:tabView:j_idt34_input"]').select_option(
-            value="FACTURA",
-            timeout=10000,
-        )
-
-        stage = "submitting invoice query"
-        try:
-            async with page.expect_response(
-                lambda response: (
-                    urlparse(response.url).hostname == "facturadorsri.sri.gob.ec"
-                    and urlparse(response.url).path == SEARCH_PATH
-                    and response.request.method == "POST"
-                ),
-                timeout=30000,
-            ) as response_info:
-                await page.locator(SEARCH_SUBMIT_SELECTOR).click(timeout=10000)
-            search_response = await response_info.value
-        except PlaywrightTimeoutError:
-            raise SRIClientError("SRI browser query did not receive a response.") from None
-
-        if not search_response.ok:
-            raise SRIClientError(
-                f"SRI browser query failed (HTTP {search_response.status})."
-            )
-        stage = "waiting for invoice results"
-        await search_response.finished()
-        await page.wait_for_function(
-            "() => !window.PrimeFaces?.ajax?.Queue "
-            "|| typeof window.PrimeFaces.ajax.Queue.isEmpty !== 'function' "
-            "|| window.PrimeFaces.ajax.Queue.isEmpty()",
-            timeout=15000,
-        )
-        stage = "reading visible invoice table"
-        table = page.locator(TABLE_SELECTOR)
-        await table.wait_for(state="attached", timeout=15000)
-        visible_count, visible_total, monthly_totals = await _read_visible_sales_summary(
-            table,
+        (
+            visible_count,
+            visible_total,
+            monthly_totals,
+            pagination_present,
+            more_pages_available,
+        ) = await _query_monthly_sales_totals(
+            page,
             start_date,
             end_date,
         )
-
-        paginator = page.locator(
-            '[id^="form:tabView:dataTableComprobantes_paginator"]'
-        ).first
-        pagination_present = await paginator.count() > 0
-        next_page = paginator.locator(".ui-paginator-next") if pagination_present else None
-        more_pages_available = False
-        if next_page is not None and await next_page.count() > 0:
-            next_classes = (await next_page.get_attribute("class")) or ""
-            aria_disabled = await next_page.get_attribute("aria-disabled")
-            more_pages_available = (
-                "ui-state-disabled" not in next_classes
-                and aria_disabled != "true"
-            )
 
         return {
             "login_confirmed": True,
@@ -497,66 +588,17 @@ async def consult_sri_sales_totals_with_browser(
         if not login_result["login_confirmed"]:
             raise SRIClientError("SRI browser login was not confirmed.")
 
-        stage = "opening invoice query page"
-        await page.goto(SEARCH_URL, wait_until="domcontentloaded", timeout=30000)
-        current_url = urlparse(page.url)
-        if (
-            current_url.hostname != "facturadorsri.sri.gob.ec"
-            or current_url.path != SEARCH_PATH
-        ):
-            raise SRIClientError("SRI browser did not open the invoice query page.")
-
-        stage = "filling invoice start date"
-        await page.locator('[name="form:tabView:clnFechaInicio_input"]').fill(
-            start_date.strftime("%d/%m/%Y"),
-            timeout=10000,
-        )
-        stage = "filling invoice end date"
-        await page.locator('[name="form:tabView:j_idt32_input"]').fill(
-            end_date.strftime("%d/%m/%Y"),
-            timeout=10000,
-        )
-        stage = "selecting invoice document type"
-        await page.locator('[name="form:tabView:j_idt34_input"]').select_option(
-            value="FACTURA",
-            timeout=10000,
-        )
-
-        stage = "submitting invoice query"
-        try:
-            async with page.expect_response(
-                lambda response: (
-                    urlparse(response.url).hostname == "facturadorsri.sri.gob.ec"
-                    and urlparse(response.url).path == SEARCH_PATH
-                    and response.request.method == "POST"
-                ),
-                timeout=30000,
-            ) as response_info:
-                await page.locator(SEARCH_SUBMIT_SELECTOR).click(timeout=10000)
-            search_response = await response_info.value
-        except PlaywrightTimeoutError:
-            raise SRIClientError("SRI browser query did not receive a response.") from None
-
-        if not search_response.ok:
-            raise SRIClientError(
-                f"SRI browser query failed (HTTP {search_response.status})."
+        visible_count, visible_total, monthly_totals, _, _ = (
+            await _query_monthly_sales_totals(
+                page,
+                start_date,
+                end_date,
             )
-        stage = "waiting for invoice results"
-        await search_response.finished()
-        await page.wait_for_function(
-            "() => !window.PrimeFaces?.ajax?.Queue "
-            "|| typeof window.PrimeFaces.ajax.Queue.isEmpty !== 'function' "
-            "|| window.PrimeFaces.ajax.Queue.isEmpty()",
-            timeout=15000,
         )
-
-        stage = "reading invoice table"
-        table = page.locator(TABLE_SELECTOR)
-        await table.wait_for(state="attached", timeout=15000)
-        return await _read_visible_sales_summary(
-            table,
-            start_date,
-            end_date,
+        return (
+            visible_count,
+            visible_total,
+            monthly_totals,
         )
     except SRIClientError:
         raise

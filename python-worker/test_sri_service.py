@@ -522,6 +522,82 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(monthly, {"2026-09": Decimal("1244.75")})
         self.assertNotIn("private-access-key", str((count, total, monthly)))
 
+    def test_month_ranges_split_multi_month_period_into_calendar_months(self):
+        self.assertEqual(
+            sri_browser._month_ranges(date(2026, 1, 1), date(2026, 3, 15)),
+            [
+                (date(2026, 1, 1), date(2026, 1, 31)),
+                (date(2026, 2, 1), date(2026, 2, 28)),
+                (date(2026, 3, 1), date(2026, 3, 15)),
+            ],
+        )
+        self.assertEqual(
+            sri_browser._month_ranges(date(2026, 12, 15), date(2027, 1, 10)),
+            [
+                (date(2026, 12, 15), date(2026, 12, 31)),
+                (date(2027, 1, 1), date(2027, 1, 10)),
+            ],
+        )
+
+    async def test_monthly_sales_queries_aggregate_calendar_months(self):
+        calls = []
+
+        class FakePage:
+            url = sri_browser.SEARCH_URL
+
+            async def goto(self, *_args, **_kwargs):
+                return None
+
+        async def fake_query_period(page, start, end):
+            self.assertIsInstance(page, FakePage)
+            calls.append((start, end))
+            amount = {
+                1: Decimal("200.00"),
+                2: Decimal("0"),
+                3: Decimal("25.50"),
+            }[start.month]
+            return (
+                1 if amount else 0,
+                amount,
+                {start.strftime("%Y-%m"): amount},
+                True,
+                False,
+            )
+
+        with patch.object(
+            sri_browser,
+            "_query_visible_sales_period",
+            fake_query_period,
+        ):
+            result = await sri_browser._query_monthly_sales_totals(
+                FakePage(),
+                date(2026, 1, 1),
+                date(2026, 3, 15),
+            )
+
+        self.assertEqual(
+            calls,
+            [
+                (date(2026, 1, 1), date(2026, 1, 31)),
+                (date(2026, 2, 1), date(2026, 2, 28)),
+                (date(2026, 3, 1), date(2026, 3, 15)),
+            ],
+        )
+        self.assertEqual(
+            result,
+            (
+                2,
+                Decimal("225.50"),
+                {
+                    "2026-01": Decimal("200.00"),
+                    "2026-02": Decimal("0"),
+                    "2026-03": Decimal("25.50"),
+                },
+                True,
+                False,
+            ),
+        )
+
     def test_browser_query_aggregation_extracts_date_from_cell_text(self):
         rows = [
             ["Fecha de emisión: 01/09/2026 10:15", "FACTURA", "number", "ruc",
@@ -948,17 +1024,17 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
         filter_cases = (
             (
                 '[name="form:tabView:clnFechaInicio_input"]',
-                "filling invoice start date",
+                "filling 2026-09 invoice start date",
                 "fill",
             ),
             (
                 '[name="form:tabView:j_idt32_input"]',
-                "filling invoice end date",
+                "filling 2026-09 invoice end date",
                 "fill",
             ),
             (
                 '[name="form:tabView:j_idt34_input"]',
-                "selecting invoice document type",
+                "selecting 2026-09 invoice document type",
                 "select_option",
             ),
         )
@@ -1051,7 +1127,7 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("private filter detail", str(error.exception))
                 self.assertNotIn("private-user", str(error.exception))
                 self.assertNotIn("private-password", str(error.exception))
-                if expected_stage == "selecting invoice document type":
+                if expected_stage == "selecting 2026-09 invoice document type":
                     self.assertEqual(
                         selected_options,
                         [{"value": "FACTURA", "timeout": 10000}],
@@ -1146,6 +1222,9 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
 
             async def get_attribute(self, name):
                 return None
+
+            async def count(self):
+                return 0
 
         class FakeRow:
             def locator(self, selector):
