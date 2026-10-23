@@ -827,6 +827,28 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private-user", str(result))
         self.assertNotIn("private-password", str(result))
 
+    async def test_playwright_login_reports_failed_step_without_browser_error_text(self):
+        class FakePage:
+            def on(self, *_args):
+                return None
+
+            async def goto(self, *_args, **_kwargs):
+                raise sri_browser.PlaywrightError("private browser detail")
+
+        with self.assertRaisesRegex(
+            SRIClientError,
+            r"SRI browser login failed during opening SRI login page \(Error\)\.",
+        ) as error:
+            await sri_browser._sign_in(
+                FakePage(),
+                "private-user",
+                "private-password",
+            )
+
+        self.assertNotIn("private browser detail", str(error.exception))
+        self.assertNotIn("private-user", str(error.exception))
+        self.assertNotIn("private-password", str(error.exception))
+
     async def test_visible_status_indicators_ignore_hidden_elements(self):
         visible_selectors = {
             f"{sri_browser.LOGIN_ERROR_SELECTOR}:visible",
