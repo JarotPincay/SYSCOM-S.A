@@ -307,6 +307,7 @@ class HealthEndpointTests(unittest.IsolatedAsyncioTestCase):
                 service.app.dependency_overrides.pop(service.validate_supabase_token, None)
 
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["visible_invoice_count"], 2)
         self.assertEqual(response.json()["visible_sales_total"], "42.50")
         self.assertFalse(response.json()["pagination_complete"])
         self.assertEqual(
@@ -481,6 +482,7 @@ class ConsultationPersistenceTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(result.consulta_id, UUID(consultation_id))
+        self.assertEqual(result.visible_invoice_count, 1)
         self.assertEqual(result.sales_total, Decimal("12.50"))
         self.assertEqual(result.monthly_totals, {"2026-09": Decimal("12.50")})
         self.assertEqual(result.invoices, [])

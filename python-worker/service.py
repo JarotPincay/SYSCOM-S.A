@@ -164,6 +164,7 @@ class ConsultationResponse(BaseModel):
     consulta_id: UUID
     period_start: date
     period_end: date
+    visible_invoice_count: int
     invoices: list[InvoiceResult]
     sales_total: Decimal
     monthly_totals: dict[str, Decimal]
@@ -546,6 +547,7 @@ async def search_invoices(
         raise HTTPException(status_code=401, detail="Supabase user identity is invalid.")
 
     sales_total = Decimal("0")
+    visible_invoice_count = 0
     monthly_totals = _empty_months(start, end)
     pagination_complete = False
     async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as supabase:
@@ -606,6 +608,7 @@ async def search_invoices(
         consulta_id=consultation_id,
         period_start=start,
         period_end=end,
+        visible_invoice_count=visible_invoice_count,
         invoices=[],
         sales_total=sales_total,
         monthly_totals=monthly_totals,

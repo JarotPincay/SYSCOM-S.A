@@ -138,16 +138,6 @@ def _find_header_column(
     )
 
 
-async def _read_row_cells(row: Any) -> list[str]:
-    return await row.locator("td").evaluate_all(
-        "(cells) => cells.map((cell) => {"
-        "const clone = cell.cloneNode(true);"
-        "clone.querySelectorAll('.ui-column-title').forEach((label) => label.remove());"
-        "return (clone.textContent || '').trim();"
-        "})"
-    )
-
-
 async def _read_sales_cells(
     row: Any,
     date_column_index: int,
@@ -161,6 +151,32 @@ async def _read_sales_cells(
         "return (clone.textContent || '').trim();"
         "})",
         [date_column_index, total_column_index],
+    )
+
+
+async def _read_visible_sales_summary(
+    table: Any,
+    start_date: date,
+    end_date: date,
+) -> tuple[int, Decimal, dict[str, Decimal]]:
+    headers = await table.locator("thead th").all_text_contents()
+    date_column_index = _find_header_column(
+        headers,
+        {"fecha de emision", "fecha emision"},
+        "invoice date",
+    )
+    total_column_index = _find_total_column(headers)
+    rows = await table.locator("tbody tr").all()
+    row_values = [
+        await _read_sales_cells(row, date_column_index, total_column_index)
+        for row in rows
+    ]
+    return _aggregate_visible_rows(
+        row_values,
+        start_date,
+        end_date,
+        total_column_index=total_column_index,
+        date_column_index=date_column_index,
     )
 
 
@@ -382,19 +398,10 @@ async def diagnose_sri_query_with_browser(
         stage = "reading visible invoice table"
         table = page.locator(TABLE_SELECTOR)
         await table.wait_for(state="attached", timeout=15000)
-        headers = await table.locator("thead th").all_text_contents()
-        total_column_index = _find_total_column(headers)
-        rows = await table.locator("tbody tr").all()
-        row_values: list[list[str]] = []
-        for row in rows:
-            row_values.append(
-                await _read_sales_cells(row, date_column_index, total_column_index)
-            )
-        visible_count, visible_total, monthly_totals = _aggregate_visible_rows(
-            row_values,
+        visible_count, visible_total, monthly_totals = await _read_visible_sales_summary(
+            table,
             start_date,
             end_date,
-            total_column_index,
         )
 
         paginator = page.locator(
@@ -533,23 +540,10 @@ async def consult_sri_sales_totals_with_browser(
         stage = "reading invoice table"
         table = page.locator(TABLE_SELECTOR)
         await table.wait_for(state="attached", timeout=15000)
-        headers = await table.locator("thead th").all_text_contents()
-        date_column_index = _find_header_column(
-            headers,
-            {"fecha de emision", "fecha emision"},
-            "invoice date",
-        )
-        total_column_index = _find_total_column(headers)
-        rows = await table.locator("tbody tr").all()
-        row_values: list[list[str]] = []
-        for row in rows:
-            row_values.append(await _read_row_cells(row))
-        return _aggregate_visible_rows(
-            row_values,
+        return await _read_visible_sales_summary(
+            table,
             start_date,
             end_date,
-            total_column_index=total_column_index,
-            date_column_index=date_column_index,
         )
     except SRIClientError:
         raise

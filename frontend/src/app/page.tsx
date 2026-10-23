@@ -156,6 +156,7 @@ type FacturadorResult = {
   consulta_id: string;
   period_start: string;
   period_end: string;
+  visible_invoice_count?: number;
   invoices: FacturadorInvoice[];
   sales_total: number;
   monthly_totals: Record<string, number>;
