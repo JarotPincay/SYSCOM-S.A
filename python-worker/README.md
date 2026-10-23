@@ -1,6 +1,6 @@
 # SRI consultation API
 
-This isolated FastAPI service validates the caller's Supabase access token against `/auth/v1/user`, checks ownership of the selected contributor/client, then logs in to SRI. It downloads visible XML files sequentially, analyzes them with `parser.py`, and persists the consultation, invoice fields, parsed analysis, and original XML through Supabase PostgREST using the caller's token and RLS. SRI username/password, cookies, and JSF ViewState remain only in memory for the request and are never persisted or logged.
+This isolated FastAPI service validates the caller's Supabase access token against `/auth/v1/user`, checks ownership of the selected contributor/client, then logs in to SRI. It reads the visible invoice dates and totals, calculates the requested-period summaries, and persists only the consultation totals through Supabase PostgREST using the caller's token and RLS. It does not download or store XML or invoice-level details. SRI username/password, cookies, and JSF ViewState remain only in memory for the request and are never persisted or logged.
 
 There are two separate environment templates in this folder:
 
@@ -71,9 +71,11 @@ visible page. For example, the current year to date can be requested with:
 }
 ```
 
-Supported periods are `month`, `semester`, `year_to_date`, and `custom` (`start_date`/`end_date` use ISO `YYYY-MM-DD`). Current/in-progress Ecuador calendar periods end yesterday; completed past periods use their full calendar boundaries. `year_to_date` is limited to the current Ecuador calendar year. The SRI query currently filters `FACTURA` only and the response always sets `pagination_complete` to `false`: only the visible first page is supported, and other document types and SRI pagination have not been established. Each visible invoice is downloaded sequentially using its observed row action and parsed by `parser.py`.
+Supported periods are `month`, `semester`, `year_to_date`, and `custom` (`start_date`/`end_date` use ISO `YYYY-MM-DD`). Current/in-progress Ecuador calendar periods end yesterday; completed past periods use their full calendar boundaries. `year_to_date` is limited to the current Ecuador calendar year. The SRI query currently filters `FACTURA` only and the response always sets `pagination_complete` to `false`: only the visible first page is supported, and other document types and SRI pagination have not been established. The API reads only the visible dates and totals; it does not request XML files or persist invoice-level records.
 
-Successful requests persist the original XML and parsed information, associate saved invoices with the consultation, and return `consulta_id`, visible-page `sales_total`, `monthly_totals`, invoice rows, `pagination_complete`, and `pagination_note`. Consultations are marked `parcial` until page traversal is implemented. Failed SRI logins are recorded as failed consultations without saving credentials. A visible-page total is not a complete tax report and must not be treated as a final tax calculation.
+Successful requests persist the consultation, visible invoice count, and visible-page total, and return `consulta_id`, `sales_total`, `monthly_totals`, an empty `invoices` list, `pagination_complete`, and `pagination_note`. Consultations are marked `parcial` until page traversal is implemented. Failed SRI logins are recorded as failed consultations without saving credentials. A visible-page total is not a complete tax report and must not be treated as a final tax calculation.
+
+The production `POST /api/sri/invoices/search` consultation uses the authenticated Playwright browser session for SRI login and first-page total retrieval. It persists only the consultation totals and does not download XML. The query remains limited to `FACTURA` and the visible first page; browser automation does not make SRI pagination complete.
 
 Run the isolated protocol/date tests with:
 

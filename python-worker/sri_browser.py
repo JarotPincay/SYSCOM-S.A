@@ -15,9 +15,19 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 
 try:
-    from sri_client import LOGIN_URL, SEARCH_URL, SRIClientError, _safe_network_error_summary
+    from sri_client import (
+        LOGIN_URL,
+        SEARCH_URL,
+        SRIClientError,
+        _safe_network_error_summary,
+    )
 except ImportError:
-    from .sri_client import LOGIN_URL, SEARCH_URL, SRIClientError, _safe_network_error_summary
+    from .sri_client import (
+        LOGIN_URL,
+        SEARCH_URL,
+        SRIClientError,
+        _safe_network_error_summary,
+    )
 
 BASE_PATH = "/portal-facturadorsri-internet"
 LOGIN_PATH = f"{BASE_PATH}/login.html"
@@ -99,17 +109,59 @@ def _parse_invoice_date(value: str) -> date:
 
 
 def _find_total_column(headers: list[str]) -> int:
-    accepted_headers = {"total", "valor total", "importe total", "total factura"}
+    return _find_header_column(
+        headers,
+        {"total", "valor total", "importe total", "total factura"},
+        "total",
+    )
+
+
+def _normalize_header(value: str) -> str:
+    normalized = "".join(
+        character
+        for character in unicodedata.normalize("NFKD", value.casefold())
+        if not unicodedata.combining(character)
+    )
+    return " ".join(re.findall(r"[a-z0-9]+", normalized))
+
+
+def _find_header_column(
+    headers: list[str],
+    accepted_headers: set[str],
+    description: str,
+) -> int:
     for index, header in enumerate(headers):
-        normalized = "".join(
-            character
-            for character in unicodedata.normalize("NFKD", header.casefold())
-            if not unicodedata.combining(character)
-        )
-        normalized = " ".join(re.findall(r"[a-z0-9]+", normalized))
-        if normalized in accepted_headers:
+        if _normalize_header(header) in accepted_headers:
             return index
-    raise SRIClientError("SRI invoice table does not expose a recognizable total column.")
+    raise SRIClientError(
+        f"SRI invoice table does not expose a recognizable {description} column."
+    )
+
+
+async def _read_row_cells(row: Any) -> list[str]:
+    return await row.locator("td").evaluate_all(
+        "(cells) => cells.map((cell) => {"
+        "const clone = cell.cloneNode(true);"
+        "clone.querySelectorAll('.ui-column-title').forEach((label) => label.remove());"
+        "return (clone.textContent || '').trim();"
+        "})"
+    )
+
+
+async def _read_sales_cells(
+    row: Any,
+    date_column_index: int,
+    total_column_index: int,
+) -> list[str]:
+    return await row.locator("td").evaluate_all(
+        "(cells, indexes) => cells.map((cell, index) => {"
+        "if (!indexes.includes(index)) return '';"
+        "const clone = cell.cloneNode(true);"
+        "clone.querySelectorAll('.ui-column-title').forEach((label) => label.remove());"
+        "return (clone.textContent || '').trim();"
+        "})",
+        [date_column_index, total_column_index],
+    )
 
 
 async def _has_visible_element(page: Any, selector: str) -> bool:
@@ -121,14 +173,15 @@ def _aggregate_visible_rows(
     start_date: date,
     end_date: date,
     total_column_index: int = 6,
+    date_column_index: int = 0,
 ) -> tuple[int, Decimal, dict[str, Decimal]]:
     visible_count = 0
     visible_total = Decimal("0")
     monthly_totals: dict[str, Decimal] = {}
     for row_number, cells in enumerate(rows, start=1):
-        if len(cells) <= total_column_index:
+        if len(cells) <= max(total_column_index, date_column_index):
             continue
-        invoice_date = _parse_invoice_date(cells[0])
+        invoice_date = _parse_invoice_date(cells[date_column_index])
         if not start_date <= invoice_date <= end_date:
             continue
         try:
@@ -334,7 +387,9 @@ async def diagnose_sri_query_with_browser(
         rows = await table.locator("tbody tr").all()
         row_values: list[list[str]] = []
         for row in rows:
-            row_values.append(await row.locator("td").all_text_contents())
+            row_values.append(
+                await _read_sales_cells(row, date_column_index, total_column_index)
+            )
         visible_count, visible_total, monthly_totals = _aggregate_visible_rows(
             row_values,
             start_date,
@@ -402,4 +457,128 @@ async def diagnose_sri_query_with_browser(
                 ) from None
             raise SRIClientError(
                 f"SRI browser diagnostic cleanup failed ({cleanup_summary})."
+            ) from None
+
+
+async def consult_sri_sales_totals_with_browser(
+    username: str,
+    password: str,
+    start_date: date,
+    end_date: date,
+) -> tuple[int, Decimal, dict[str, Decimal]]:
+    browser = None
+    playwright = None
+    stage = "browser startup"
+    try:
+        playwright, browser = await _start_browser()
+        page = await browser.new_page()
+        stage = "SRI login"
+        login_result = await _sign_in(page, username, password)
+        if not login_result["login_confirmed"]:
+            raise SRIClientError("SRI browser login was not confirmed.")
+
+        stage = "opening invoice query page"
+        await page.goto(SEARCH_URL, wait_until="domcontentloaded", timeout=30000)
+        current_url = urlparse(page.url)
+        if (
+            current_url.hostname != "facturadorsri.sri.gob.ec"
+            or current_url.path != SEARCH_PATH
+        ):
+            raise SRIClientError("SRI browser did not open the invoice query page.")
+
+        stage = "filling invoice start date"
+        await page.locator('[name="form:tabView:clnFechaInicio_input"]').fill(
+            start_date.strftime("%d/%m/%Y"),
+            timeout=10000,
+        )
+        stage = "filling invoice end date"
+        await page.locator('[name="form:tabView:j_idt32_input"]').fill(
+            end_date.strftime("%d/%m/%Y"),
+            timeout=10000,
+        )
+        stage = "selecting invoice document type"
+        await page.locator('[name="form:tabView:j_idt34_input"]').select_option(
+            value="FACTURA",
+            timeout=10000,
+        )
+
+        stage = "submitting invoice query"
+        try:
+            async with page.expect_response(
+                lambda response: (
+                    urlparse(response.url).hostname == "facturadorsri.sri.gob.ec"
+                    and urlparse(response.url).path == SEARCH_PATH
+                    and response.request.method == "POST"
+                ),
+                timeout=30000,
+            ) as response_info:
+                await page.locator(SEARCH_SUBMIT_SELECTOR).click(timeout=10000)
+            search_response = await response_info.value
+        except PlaywrightTimeoutError:
+            raise SRIClientError("SRI browser query did not receive a response.") from None
+
+        if not search_response.ok:
+            raise SRIClientError(
+                f"SRI browser query failed (HTTP {search_response.status})."
+            )
+        stage = "waiting for invoice results"
+        await search_response.finished()
+        await page.wait_for_function(
+            "() => !window.PrimeFaces?.ajax?.Queue "
+            "|| typeof window.PrimeFaces.ajax.Queue.isEmpty !== 'function' "
+            "|| window.PrimeFaces.ajax.Queue.isEmpty()",
+            timeout=15000,
+        )
+
+        stage = "reading invoice table"
+        table = page.locator(TABLE_SELECTOR)
+        await table.wait_for(state="attached", timeout=15000)
+        headers = await table.locator("thead th").all_text_contents()
+        date_column_index = _find_header_column(
+            headers,
+            {"fecha de emision", "fecha emision"},
+            "invoice date",
+        )
+        total_column_index = _find_total_column(headers)
+        rows = await table.locator("tbody tr").all()
+        row_values: list[list[str]] = []
+        for row in rows:
+            row_values.append(await _read_row_cells(row))
+        return _aggregate_visible_rows(
+            row_values,
+            start_date,
+            end_date,
+            total_column_index=total_column_index,
+            date_column_index=date_column_index,
+        )
+    except SRIClientError:
+        raise
+    except PlaywrightError as error:
+        raise SRIClientError(
+            f"SRI browser consultation failed during {stage} "
+            f"({_safe_network_error_summary(error)})."
+        ) from None
+    finally:
+        active_error = sys.exc_info()[1]
+        cleanup_errors: list[PlaywrightError] = []
+        if browser is not None:
+            try:
+                await browser.close()
+            except PlaywrightError as error:
+                cleanup_errors.append(error)
+        if playwright is not None:
+            try:
+                await playwright.stop()
+            except PlaywrightError as error:
+                cleanup_errors.append(error)
+        if cleanup_errors:
+            cleanup_summary = " -> ".join(
+                _safe_network_error_summary(error) for error in cleanup_errors
+            )
+            if active_error is not None:
+                raise SRIClientError(
+                    f"{active_error} Cleanup also failed ({cleanup_summary})."
+                ) from None
+            raise SRIClientError(
+                f"SRI browser consultation cleanup failed ({cleanup_summary})."
             ) from None

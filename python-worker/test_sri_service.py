@@ -14,10 +14,11 @@ from fastapi.security import HTTPAuthorizationCredentials
 import service
 import sri_browser
 from service import ConsultationRequest, resolve_period
-from sri_client import InvoiceRecord, SRIClientError, SRIInvoiceClient
+from sri_client import SRIClientError, SRIInvoiceClient
 from sri_browser import (
     _aggregate_visible_rows,
     _find_total_column,
+    consult_sri_sales_totals_with_browser,
     diagnose_sri_login_with_browser,
 )
 
@@ -407,11 +408,10 @@ class RequestValidationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ConsultationPersistenceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_consultation_persists_xml_and_visible_totals_without_sri_secrets(self):
+    async def test_consultation_persists_only_totals_without_invoice_records_or_sri_secrets(self):
         user_id = "00000000-0000-0000-0000-000000000011"
         contributor_id = "00000000-0000-0000-0000-000000000012"
         consultation_id = "00000000-0000-0000-0000-000000000013"
-        invoice_id = "00000000-0000-0000-0000-000000000014"
         bodies: list[tuple[str, str, object]] = []
         updates: list[tuple[str, object]] = []
 
@@ -432,44 +432,19 @@ class ConsultationPersistenceTests(unittest.IsolatedAsyncioTestCase):
                     return httpx.Response(200, json=[{"id": contributor_id}])
                 if method == "POST" and resource == "consultas_facturador":
                     return httpx.Response(201, json=[{"id": consultation_id}])
-                if method == "POST" and resource == "comprobantes_facturador":
-                    return httpx.Response(201, json=[{"id": invoice_id}])
                 if method == "PATCH" and resource == "consultas_facturador":
                     updates.append((resource, json))
                     return httpx.Response(204)
-                if method == "POST" and resource == "consultas_facturador_comprobantes":
-                    return httpx.Response(201)
                 self.fail(f"Unexpected Supabase call: {method} {resource}")
 
             def fail(self, message):
                 raise AssertionError(message)
 
-        record = InvoiceRecord(
-            date="20/09/2026",
-            document_type="FACTURA",
-            number="001-001-000000001",
-            identification="1790000000001",
-            name="Customer",
-            access_key="sample-access-key",
-            total="12.50",
-            action_field="form:tabView:dataTableComprobantes:0:j_idt64",
-        )
-
-        class MockSRIClient:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *_args):
-                pass
-
-            async def login(self, _username, _password):
-                return None
-
-            async def search(self, _start, _end):
-                return [record]
-
-            async def download_xml(self, _record, _start, _end):
-                return INVOICE_XML
+        async def fake_browser_consultation(username, password, start, end):
+            self.assertEqual(username, "temporary-sri-user")
+            self.assertEqual(password, "temporary-sri-password")
+            self.assertEqual((start, end), (date(2026, 9, 1), date(2026, 9, 26)))
+            return 1, Decimal("12.50"), {"2026-09": Decimal("12.50")}
 
         request = ConsultationRequest(
             username="temporary-sri-user",
@@ -492,7 +467,11 @@ class ConsultationPersistenceTests(unittest.IsolatedAsyncioTestCase):
                 },
             ),
             patch.object(service.httpx, "AsyncClient", MockSupabaseClient),
-            patch.object(service, "SRIInvoiceClient", MockSRIClient),
+            patch.object(
+                service,
+                "consult_sri_sales_totals_with_browser",
+                fake_browser_consultation,
+            ),
             patch.object(service, "ecuador_today", return_value=date(2026, 9, 27)),
         ):
             result = await service.search_invoices(
@@ -504,14 +483,17 @@ class ConsultationPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.consulta_id, UUID(consultation_id))
         self.assertEqual(result.sales_total, Decimal("12.50"))
         self.assertEqual(result.monthly_totals, {"2026-09": Decimal("12.50")})
+        self.assertEqual(result.invoices, [])
         self.assertFalse(result.pagination_complete)
         consultation_insert = next(body for method, resource, body in bodies if method == "POST" and resource == "consultas_facturador")
         self.assertEqual(consultation_insert["estado"], "en_proceso")
-        invoice_insert = next(body for method, resource, body in bodies if method == "POST" and resource == "comprobantes_facturador")
-        self.assertEqual(invoice_insert["xml_original"], INVOICE_XML)
-        self.assertEqual(invoice_insert["valor_total"], "12.50")
         self.assertEqual(updates[-1][1]["estado"], "parcial")
         self.assertEqual(updates[-1][1]["comprobantes_count"], 1)
+        self.assertEqual(updates[-1][1]["total_ventas"], "12.50")
+        self.assertEqual(
+            [resource for method, resource, _body in bodies if method == "POST"],
+            ["consultas_facturador"],
+        )
         self.assertNotIn("temporary-sri-password", repr(bodies))
         self.assertNotIn("temporary-sri-user", repr(bodies))
 
@@ -1050,6 +1032,175 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
                         selected_options,
                         [{"value": "FACTURA", "timeout": 10000}],
                     )
+
+    async def test_browser_consultation_reads_totals_without_requesting_xml(self):
+        headers = [
+            "Fecha de emisión",
+            "Tipo de comprobante",
+            "Número de comprobante",
+            "Identificación",
+            "Razón social",
+            "Clave de acceso/ Nro. Autorización",
+            "Valor total",
+            "",
+        ]
+        cells = [
+            "20/09/2026",
+            "FACTURA",
+            "001-001-000000001",
+            "1790000000001",
+            "Cliente",
+            "sample-access-key",
+            "2000,00",
+            "XML",
+        ]
+        class FakeResponse:
+            ok = True
+            status = 200
+            headers = {"content-type": "text/html"}
+
+            async def finished(self):
+                return None
+
+        class FakeResponseContext:
+            def __init__(self, response):
+                self.response = response
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            @property
+            def value(self):
+                async def get_value():
+                    return self.response
+
+                return get_value()
+
+        class FakeLocator:
+            def __init__(self, page, selector):
+                self.page = page
+                self.selector = selector
+
+            @property
+            def first(self):
+                return self
+
+            async def fill(self, *_args, **_kwargs):
+                return None
+
+            async def select_option(self, **_kwargs):
+                return None
+
+            async def click(self, **_kwargs):
+                return None
+
+            async def wait_for(self, **_kwargs):
+                return None
+
+            async def all_text_contents(self):
+                if self.selector == "thead th":
+                    return headers
+                return []
+
+            async def all(self):
+                if self.selector == "tbody tr":
+                    return [FakeRow()]
+                return []
+
+            async def evaluate_all(self, _script, indexes=None):
+                if self.selector == "td":
+                    if indexes is not None:
+                        return [
+                            cell if index in indexes else ""
+                            for index, cell in enumerate(cells)
+                        ]
+                    return cells
+                return []
+
+            async def get_attribute(self, name):
+                return None
+
+        class FakeRow:
+            def locator(self, selector):
+                return FakeLocator(None, selector)
+
+        class FakeTable(FakeLocator):
+            def locator(self, selector):
+                return FakeLocator(self.page, selector)
+
+        class FakePage:
+            url = sri_browser.SEARCH_URL
+
+            def __init__(self):
+                self.response_count = 0
+
+            async def goto(self, *_args, **_kwargs):
+                return None
+
+            def locator(self, selector):
+                if selector == sri_browser.TABLE_SELECTOR:
+                    return FakeTable(self, selector)
+                return FakeLocator(self, selector)
+
+            async def wait_for_function(self, *_args, **_kwargs):
+                return None
+
+            def expect_response(self, *_args, **_kwargs):
+                self.response_count += 1
+                return FakeResponseContext(FakeResponse())
+
+        class FakeBrowser:
+            async def new_page(self):
+                return FakePage()
+
+            async def close(self):
+                return None
+
+        class FakePlaywright:
+            async def stop(self):
+                return None
+
+        async def fake_start_browser():
+            return FakePlaywright(), FakeBrowser()
+
+        async def fake_sign_in(*_args):
+            return {"login_confirmed": True}
+
+        page = None
+
+        async def fake_start_browser_with_page():
+            nonlocal page
+            page = FakePage()
+            return FakePlaywright(), FakeBrowserWithPage(page)
+
+        class FakeBrowserWithPage(FakeBrowser):
+            def __init__(self, browser_page):
+                self.browser_page = browser_page
+
+            async def new_page(self):
+                return self.browser_page
+
+        with (
+            patch.object(sri_browser, "_start_browser", fake_start_browser_with_page),
+            patch.object(sri_browser, "_sign_in", fake_sign_in),
+        ):
+            count, total, monthly = (
+                await consult_sri_sales_totals_with_browser(
+                    "private-user",
+                    "private-password",
+                    date(2026, 9, 1),
+                    date(2026, 9, 30),
+                )
+            )
+
+        self.assertEqual(count, 1)
+        self.assertEqual(total, Decimal("2000.00"))
+        self.assertEqual(monthly, {"2026-09": Decimal("2000.00")})
+        self.assertIsNotNone(page)
+        self.assertEqual(page.response_count, 1)
 
     async def test_login_page_connectivity_probe_reports_only_safe_metadata(self):
         async def handler(_request: httpx.Request) -> httpx.Response:
