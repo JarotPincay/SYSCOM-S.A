@@ -6,6 +6,7 @@ import re
 import sys
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+import unicodedata
 from typing import Any
 from urllib.parse import urlparse
 
@@ -91,6 +92,20 @@ def _parse_invoice_date(value: str) -> date:
     raise SRIClientError("SRI browser query returned an invalid visible date.")
 
 
+def _find_total_column(headers: list[str]) -> int:
+    accepted_headers = {"total", "valor total", "importe total", "total factura"}
+    for index, header in enumerate(headers):
+        normalized = "".join(
+            character
+            for character in unicodedata.normalize("NFKD", header.casefold())
+            if not unicodedata.combining(character)
+        )
+        normalized = " ".join(re.findall(r"[a-z0-9]+", normalized))
+        if normalized in accepted_headers:
+            return index
+    raise SRIClientError("SRI invoice table does not expose a recognizable total column.")
+
+
 async def _has_visible_element(page: Any, selector: str) -> bool:
     return await page.locator(f"{selector}:visible").count() > 0
 
@@ -99,23 +114,25 @@ def _aggregate_visible_rows(
     rows: list[list[str]],
     start_date: date,
     end_date: date,
+    total_column_index: int = 6,
 ) -> tuple[int, Decimal, dict[str, Decimal]]:
     visible_count = 0
     visible_total = Decimal("0")
     monthly_totals: dict[str, Decimal] = {}
     for row_number, cells in enumerate(rows, start=1):
-        if len(cells) < 7:
+        if len(cells) <= total_column_index:
             continue
         invoice_date = _parse_invoice_date(cells[0])
         if not start_date <= invoice_date <= end_date:
             continue
         try:
-            amount = _parse_total(cells[6])
+            amount = _parse_total(cells[total_column_index])
         except SRIClientError:
             raise SRIClientError(
                 "SRI browser query returned an invalid visible total "
-                f"(row={row_number}, cell=7, cells={len(cells)}, "
-                f"pattern={_safe_value_pattern(cells[6])!r})."
+                f"(row={row_number}, cell={total_column_index + 1}, "
+                f"cells={len(cells)}, "
+                f"pattern={_safe_value_pattern(cells[total_column_index])!r})."
             ) from None
         visible_count += 1
         visible_total += amount
@@ -306,6 +323,8 @@ async def diagnose_sri_query_with_browser(
         stage = "reading visible invoice table"
         table = page.locator(TABLE_SELECTOR)
         await table.wait_for(state="attached", timeout=15000)
+        headers = await table.locator("thead th").all_text_contents()
+        total_column_index = _find_total_column(headers)
         rows = await table.locator("tbody tr").all()
         row_values: list[list[str]] = []
         for row in rows:
@@ -314,6 +333,7 @@ async def diagnose_sri_query_with_browser(
             row_values,
             start_date,
             end_date,
+            total_column_index,
         )
 
         paginator = page.locator(

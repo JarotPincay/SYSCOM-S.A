@@ -15,7 +15,11 @@ import service
 import sri_browser
 from service import ConsultationRequest, resolve_period
 from sri_client import InvoiceRecord, SRIClientError, SRIInvoiceClient
-from sri_browser import _aggregate_visible_rows, diagnose_sri_login_with_browser
+from sri_browser import (
+    _aggregate_visible_rows,
+    _find_total_column,
+    diagnose_sri_login_with_browser,
+)
 
 
 LOGIN_HTML = """
@@ -585,6 +589,52 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(private_value, str(error.exception))
         self.assertNotIn("CLIENTE", str(error.exception))
         self.assertNotIn("2000", str(error.exception))
+
+    def test_browser_query_finds_total_column_from_headers(self):
+        headers = [
+            "Fecha",
+            "Tipo",
+            "Número",
+            "Identificación",
+            "Nombre",
+            "Clave de acceso",
+            "Información tributaria",
+            "Valor total",
+            "Acción",
+        ]
+        rows = [
+            [
+                "01/09/2026",
+                "FACTURA",
+                "number",
+                "ruc",
+                "Name",
+                "key",
+                "texto adicional no numérico",
+                "2000,00",
+                "XML",
+            ],
+        ]
+
+        total_column_index = _find_total_column(headers)
+        count, total, monthly = _aggregate_visible_rows(
+            rows,
+            date(2026, 9, 1),
+            date(2026, 9, 30),
+            total_column_index,
+        )
+
+        self.assertEqual(total_column_index, 7)
+        self.assertEqual(count, 1)
+        self.assertEqual(total, Decimal("2000.00"))
+        self.assertEqual(monthly, {"2026-09": Decimal("2000.00")})
+
+    def test_browser_query_rejects_unknown_total_header(self):
+        with self.assertRaisesRegex(
+            SRIClientError,
+            "does not expose a recognizable total column",
+        ):
+            _find_total_column(["Fecha", "Tipo", "Importe exento"])
 
     async def test_playwright_login_diagnostic_uses_browser_session_and_returns_safe_metadata(self):
         browser_closed = False
