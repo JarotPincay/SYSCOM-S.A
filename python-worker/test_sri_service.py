@@ -570,6 +570,23 @@ class SRIClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(total, Decimal("1235.81"))
         self.assertEqual(monthly, {"2026-09": Decimal("1235.81")})
 
+    def test_browser_query_aggregation_ignores_responsive_total_header_text(self):
+        rows = [
+            ["01/09/2026", "FACTURA", "number", "ruc", "Name", "key",
+             "Valor total1063,75", "XML"],
+        ]
+
+        count, total, monthly = _aggregate_visible_rows(
+            rows,
+            date(2026, 9, 1),
+            date(2026, 9, 30),
+            total_column_index=6,
+        )
+
+        self.assertEqual(count, 1)
+        self.assertEqual(total, Decimal("1063.75"))
+        self.assertEqual(monthly, {"2026-09": Decimal("1063.75")})
+
     def test_browser_query_invalid_total_reports_only_safe_cell_pattern(self):
         private_value = "USD 2000,00 CLIENTE PRIVADO"
         rows = [
