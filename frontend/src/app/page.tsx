@@ -182,6 +182,20 @@ function ayerEcuadorISO() {
   return new Date(Date.UTC(year, month - 1, day - 1)).toISOString().slice(0, 10);
 }
 
+function mesNumeroDesdeClave(clave: string) {
+  const month = Number(clave.split("-").at(-1));
+  return Number.isInteger(month) && month >= 1 && month <= 12 ? month : null;
+}
+
+function etiquetaMesDesdeClave(clave: string, currentYear: number, monthNames: string[]) {
+  const parts = clave.split("-");
+  const year = parts.length === 2 ? Number(parts[0]) : currentYear;
+  const month = mesNumeroDesdeClave(clave);
+  return month && Number.isInteger(year)
+    ? `${monthNames[month - 1]} ${year}`
+    : `Mes ${clave}`;
+}
+
 async function supabaseAuth(email: string, password: string): Promise<Session> {
   if (!supabaseUrl || !supabaseAnonKey) {
     throw new Error("Configura NEXT_PUBLIC_SUPABASE_URL y NEXT_PUBLIC_SUPABASE_ANON_KEY.");
@@ -508,7 +522,7 @@ function comprobantesToFacturadorResult(comprobantes: ComprobanteFacturador[], c
   }));
   const monthlyTotals: Record<string, number> = {};
   for (const comprobante of sorted) {
-    const month = comprobante.fecha_emision.slice(5, 7);
+    const month = comprobante.fecha_emision.slice(0, 7);
     monthlyTotals[month] = (monthlyTotals[month] ?? 0) + Number(comprobante.valor_total);
   }
   return {
@@ -700,7 +714,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
 
   // Filtros de visualización (después de cargar)
   const [viewMode, setViewMode] = useState<"month" | "semester" | "year">("month");
-  const [selectedMonths, setSelectedMonths] = useState<number[]>([]);
+  const [selectedMonths, setSelectedMonths] = useState<string[]>([]);
 
   // Estados existentes...
   const [dataRefreshError, setDataRefreshError] = useState("");
@@ -751,7 +765,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
   // Cuando se carga el resultado, seleccionar todos los meses por defecto
   useEffect(() => {
     if (sriResult && Object.keys(sriResult.monthly_totals).length > 0) {
-      const allMonths = Object.keys(sriResult.monthly_totals).map(m => parseInt(m));
+      const allMonths = Object.keys(sriResult.monthly_totals);
       setSelectedMonths(allMonths);
     }
   }, [sriResult]);
@@ -825,7 +839,21 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
         throw new Error(typeof data.detail === "string" ? data.detail : "Error al consultar");
       }
 
-      setSriResult(data);
+      const salesTotal = Number(data.sales_total);
+      const monthlyTotals = Object.fromEntries(
+        Object.entries(data.monthly_totals).map(([month, amount]) => {
+          const numericAmount = Number(amount);
+          if (!Number.isFinite(numericAmount)) {
+            throw new Error("La API devolvió un total mensual inválido.");
+          }
+          return [month, numericAmount];
+        }),
+      );
+      if (!Number.isFinite(salesTotal)) {
+        throw new Error("La API devolvió un total de ventas inválido.");
+      }
+
+      setSriResult({ ...data, sales_total: salesTotal, monthly_totals: monthlyTotals });
       setSriResultFromDb(false);
       setSriPassword("");
     } catch (exception) {
@@ -854,7 +882,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     }
   }
 
-  function toggleMonthSelection(month: number) {
+  function toggleMonthSelection(month: string) {
     setSelectedMonths((current) =>
       current.includes(month) ? current.filter((m) => m !== month) : [...current, month]
     );
@@ -862,8 +890,8 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
 
   function toggleAllMonths() {
     if (!sriResult) return;
-    const allMonths = Object.keys(sriResult.monthly_totals).map(m => parseInt(m));
-    if (selectedMonths.length === allMonths.length) {
+    const allMonths = Object.keys(sriResult.monthly_totals);
+    if (allMonths.every((month) => selectedMonths.includes(month))) {
       setSelectedMonths([]);
     } else {
       setSelectedMonths(allMonths);
@@ -881,28 +909,34 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     if (viewMode === "month") {
       const displayData = Object.entries(monthlyTotals).map(([month, amount]) => ({
         key: month,
-        label: monthNames[parseInt(month) - 1] || `Mes ${month}`,
-        amount,
+        label: etiquetaMesDesdeClave(month, currentYear, monthNames),
+        amount: Number(amount),
         sublabel: "Valor total extraído del Facturador SRI"
       }));
       const total = displayData
-        .filter(d => selectedMonths.includes(parseInt(d.key)))
+        .filter((item) => selectedMonths.includes(item.key))
         .reduce((sum, d) => sum + d.amount, 0);
       return { total, displayData };
     } else if (viewMode === "semester") {
       const semester1 = Object.entries(monthlyTotals)
-        .filter(([m]) => parseInt(m) <= 6)
-        .reduce((sum, [, v]) => sum + v, 0);
+        .filter(([key]) => {
+          const month = mesNumeroDesdeClave(key);
+          return month !== null && month <= 6;
+        })
+        .reduce((sum, [, value]) => sum + Number(value), 0);
       const semester2 = Object.entries(monthlyTotals)
-        .filter(([m]) => parseInt(m) > 6)
-        .reduce((sum, [, v]) => sum + v, 0);
+        .filter(([key]) => {
+          const month = mesNumeroDesdeClave(key);
+          return month !== null && month >= 7;
+        })
+        .reduce((sum, [, value]) => sum + Number(value), 0);
       const displayData = [
         { key: "S1", label: `Primer Semestre ${currentYear}`, amount: semester1, sublabel: "Enero — Junio" },
         { key: "S2", label: `Segundo Semestre ${currentYear}`, amount: semester2, sublabel: "Julio — Diciembre" }
       ];
       return { total: semester1 + semester2, displayData };
     } else {
-      const total = Object.values(monthlyTotals).reduce((sum, v) => sum + v, 0);
+      const total = Object.values(monthlyTotals).reduce((sum, value) => sum + Number(value), 0);
       const displayData = [
         { key: "Y", label: `Año ${currentYear}`, amount: total, sublabel: "Total anual de ventas" }
       ];
@@ -1621,7 +1655,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                               <div className="flex items-center gap-2 px-2">
                                 <input
                                   type="checkbox"
-                                  checked={selectedMonths.length === Object.keys(sriResult.monthly_totals).length}
+                                  checked={Object.keys(sriResult.monthly_totals).length > 0 && Object.keys(sriResult.monthly_totals).every((month) => selectedMonths.includes(month))}
                                   onChange={toggleAllMonths}
                                   className="size-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                                 />
@@ -1629,15 +1663,15 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                               </div>
                               {filteredData.displayData.map((item) => (
                                 <div key={item.key} className={`flex items-center justify-between rounded-xl border-2 p-4 transition ${
-                                  selectedMonths.includes(parseInt(item.key))
+                                  selectedMonths.includes(item.key)
                                     ? "border-blue-300 bg-blue-50/50"
                                     : "border-slate-200 bg-white hover:border-slate-300"
                                 }`}>
                                   <div className="flex items-center gap-3">
                                     <input
                                       type="checkbox"
-                                      checked={selectedMonths.includes(parseInt(item.key))}
-                                      onChange={() => toggleMonthSelection(parseInt(item.key))}
+                                      checked={selectedMonths.includes(item.key)}
+                                      onChange={() => toggleMonthSelection(item.key)}
                                       className="size-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                                     />
                                     <div>
