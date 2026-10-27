@@ -31,12 +31,6 @@ La identificación del cliente se almacena como `cliente_identificacion`, porque
 puede ser una cédula de 10 dígitos o un RUC de 13 dígitos. En facturas se toma
 `identificacionComprador`; en retenciones, `identificacionSujetoRetenido`.
 
-El worker analiza facturas, notas de crédito, notas de débito, liquidaciones de
-compra y comprobantes de retención. Usa `precioTotalSinImpuesto` para respetar
-descuentos en los detalles, reconoce los totales/impuestos propios de cada tipo
-y presenta las notas de crédito con signo negativo. Las bases con tarifa 0%
-siguen formando parte del subtotal, pero generan IVA de cero.
-
 ## Orden de despliegue
 
 ### 1. Base de datos
