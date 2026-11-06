@@ -34,18 +34,39 @@
     });
   }
 
+  function extraerXmlComprobante(respuesta) {
+    const source = respuesta.trim();
+    if (!source) return null;
+
+    const documentXml = new DOMParser().parseFromString(source, 'application/xml');
+    if (!documentXml.getElementsByTagName('parsererror').length) {
+      const root = documentXml.documentElement;
+      if (['factura', 'notaCredito', 'notaDebito', 'liquidacionCompra', 'comprobanteRetencion', 'guiaRemision'].includes(root.localName)) {
+        return source;
+      }
+
+      const comprobante = [...documentXml.getElementsByTagName('*')]
+        .find((element) => element.localName === 'comprobante');
+      const embeddedXml = comprobante?.textContent?.trim()
+        .replace(/^<!\[CDATA\[([\s\S]*)\]\]>$/, '$1')
+        .trim();
+      if (embeddedXml?.startsWith('<')) {
+        const embeddedDocument = new DOMParser().parseFromString(embeddedXml, 'application/xml');
+        if (!embeddedDocument.getElementsByTagName('parsererror').length) {
+          return embeddedXml;
+        }
+      }
+    }
+
+    return null;
+  }
+
   async function descargarXmlFila(elementoLink) {
     const href = elementoLink.href;
     if (href && !href.startsWith('javascript:')) {
       const respuesta = await fetch(href, { credentials: 'same-origin' });
       const texto = await respuesta.text();
-      const comprobante = texto.match(/<comprobante>([\s\S]*?)<\/comprobante>/)?.[1]
-        ?.replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&apos;/g, "'")
-        .replace(/&amp;/g, '&');
-      const xmlString = comprobante || (texto.trim().startsWith('<?xml') ? texto : null);
+      const xmlString = extraerXmlComprobante(texto);
       if (xmlString) {
         const clienteIdentificacion = xmlString.match(
           /<identificacion(?:Comprador|SujetoRetenido)>([\s\S]*?)<\/identificacion(?:Comprador|SujetoRetenido)>/

@@ -31,6 +31,20 @@ La identificación del cliente se almacena como `cliente_identificacion`, porque
 puede ser una cédula de 10 dígitos o un RUC de 13 dígitos. En facturas se toma
 `identificacionComprador`; en retenciones, `identificacionSujetoRetenido`.
 
+El analizador reconoce facturas, notas de crédito y débito, liquidaciones de
+compra y comprobantes de retención. Las retenciones del XML se leen desde sus
+nodos `<retencion>` y se muestran en el comparativo según el periodo: IVA en
+periodos mensuales/semestrales y renta en el anual, sin estimar impuesto a la
+renta. Las notas de crédito y débito se presentan como ajustes de IVA en el
+comparativo, no en el desglose unificado ni en el detalle consolidado. El
+desglose de tarifas conserva las categorías existentes (0%, 5%, 8% y 15%).
+El comparativo solo estima IVA a pagar o crédito cuando dispone del desglose
+completo del IVA de ventas; la consulta automatizada actual del Facturador solo
+lee fechas y totales visibles, no descarga XML ni obtiene ese desglose, por lo
+que no presenta un resultado neto incompleto. Las respuestas de autorización
+SRI con XML dentro de CDATA se normalizan antes de guardar y analizar el
+comprobante.
+
 ## Orden de despliegue
 
 ### 1. Base de datos

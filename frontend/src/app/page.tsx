@@ -72,6 +72,7 @@ type Borrador = {
   motivoFallo: string | null;
 };
 type XmlPreview = {
+  tipoComprobante: string | null;
   compradorNombre: string | null;
   compradorIdentificacion: string | null;
   base: number | null;
@@ -81,6 +82,13 @@ type XmlPreview = {
   retencionIva: number | null;
   totalNeto: number | null;
   impuestos: Array<{ codigo: string | null; tarifa: number; base: number; valor: number }>;
+  retenciones: Array<{
+    codigo: string | null;
+    codigoRetencion: string | null;
+    base: number | null;
+    porcentaje: number | null;
+    valor: number;
+  }>;
   productos: Array<{ descripcion: string; base: number | null; tarifa: number | null; iva: number | null }>;
 };
 type Cliente = {
@@ -93,18 +101,6 @@ type Cliente = {
   dia_limite_declaracion: number | null;
   notas: string | null;
   activo: boolean;
-};
-type ConsultaFacturador = {
-  id: string;
-  contribuyente_id: string | null;
-  periodo_inicio: string;
-  periodo_fin: string;
-  modalidad: string;
-  estado: "en_proceso" | "completada" | "parcial" | "error";
-  comprobantes_count: number;
-  total_ventas: number;
-  consultado_en: string;
-  mensaje_error: string | null;
 };
 type SeguimientoCliente = {
   id: string;
@@ -188,6 +184,14 @@ function mesNumeroDesdeClave(clave: string) {
   return Number.isInteger(month) && month >= 1 && month <= 12 ? month : null;
 }
 
+function mesClaveDesdeFecha(value: string | null | undefined) {
+  if (!value) return null;
+  const isoDate = value.match(/^(\d{4})-(\d{2})/);
+  if (isoDate) return `${isoDate[1]}-${isoDate[2]}`;
+  const localDate = value.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  return localDate ? `${localDate[3]}-${localDate[2].padStart(2, "0")}` : null;
+}
+
 function etiquetaMesDesdeClave(clave: string, currentYear: number, monthNames: string[]) {
   const parts = clave.split("-");
   const year = parts.length === 2 ? Number(parts[0]) : currentYear;
@@ -269,6 +273,19 @@ function tipoComprobanteDesdeClave(claveAcceso: string | null) {
   return codigo ? tipos[codigo] ?? `Comprobante ${codigo}` : "Comprobante";
 }
 
+function etiquetaTipoComprobante(tipo: string | null, claveAcceso: string | null) {
+  if (!tipo) return tipoComprobanteDesdeClave(claveAcceso);
+  const tipos: Record<string, string> = {
+    FACTURA: "Factura",
+    NOTA_CREDITO: "Nota de crédito",
+    NOTA_DEBITO: "Nota de débito",
+    LIQUIDACION_COMPRA: "Liquidación de compra",
+    RETENCION: "Comprobante de retención",
+    GUIA_REMISION: "Guía de remisión",
+  };
+  return tipos[tipo] ?? tipo;
+}
+
 function obtenerTotalesFactura(factura: Factura): FacturaTotales | null {
   return Array.isArray(factura.facturas_totales)
     ? factura.facturas_totales[0] ?? null
@@ -315,8 +332,18 @@ function analizarXmlTemporal(xml: string | null, accessKey: string | null): XmlP
       return firstText(node, tag) && Number.isFinite(value) ? value : null;
     };
     const code = accessKey?.slice(8, 10);
-    const creditNote = code === "04";
-    const retentionDocument = code === "07" || elements.some((element) => element.localName === "comprobanteRetencion");
+    const rootType = documentXml.documentElement.localName;
+    const tiposComprobante: Record<string, string> = {
+      factura: "FACTURA",
+      notaCredito: "NOTA_CREDITO",
+      notaDebito: "NOTA_DEBITO",
+      liquidacionCompra: "LIQUIDACION_COMPRA",
+      comprobanteRetencion: "RETENCION",
+      guiaRemision: "GUIA_REMISION",
+    };
+    const tipoComprobante = tiposComprobante[rootType] ?? null;
+    const creditNote = code === "04" || rootType === "notaCredito";
+    const retentionDocument = code === "07" || rootType === "comprobanteRetencion";
     const compradorNombre = firstText(documentXml, "razonSocialComprador")
       || firstText(documentXml, "razonSocialSujetoRetenido")
       || null;
@@ -331,7 +358,12 @@ function analizarXmlTemporal(xml: string | null, accessKey: string | null): XmlP
       return rates[taxCode] ?? 0;
     };
     const totalTaxRoot = elements.find((element) => element.localName === "totalConImpuestos");
-    const taxBlocks = totalTaxRoot ? elementsNamed(totalTaxRoot, "totalImpuesto") : [];
+    const debitTaxRoot = elements.find((element) => element.localName === "infoNotaDebito");
+    const taxBlocks = totalTaxRoot
+      ? elementsNamed(totalTaxRoot, "totalImpuesto")
+      : debitTaxRoot
+        ? elementsNamed(debitTaxRoot, "impuesto")
+        : [];
     const taxesByTypeAndRate = new Map<string, { codigo: string | null; tarifa: number; base: number; valor: number }>();
     for (const tax of taxBlocks) {
       const codigo = firstText(tax, "codigo") || null;
@@ -352,14 +384,29 @@ function analizarXmlTemporal(xml: string | null, accessKey: string | null): XmlP
     let retencion = 0;
     let retencionRenta: number | null = null;
     let retencionIva: number | null = null;
+    const withholdingBlocks = retentionDocument ? elementsNamed(documentXml, "retencion") : [];
+    const withholdingTaxes = withholdingBlocks.length
+      ? withholdingBlocks
+      : retentionDocument
+        ? elementsNamed(documentXml, "impuesto").filter((tax) => numberValue(tax, "valorRetenido") !== null)
+        : [];
+    const retenciones = withholdingTaxes.map((tax) => ({
+      codigo: firstText(tax, "codigo") || null,
+      codigoRetencion: firstText(tax, "codigoRetencion") || null,
+      base: numberValue(tax, "baseImponible"),
+      porcentaje: numberValue(tax, "porcentajeRetener"),
+      valor: numberValue(tax, "valorRetenido") ?? 0,
+    }));
     if (retentionDocument) {
-      const withholdingBlocks = elementsNamed(documentXml, "impuesto");
       if (base === null) {
-        base = withholdingBlocks.reduce((sum, tax) => sum + (numberValue(tax, "baseImponible") ?? 0), 0);
+        const supportingDocuments = elementsNamed(documentXml, "docSustento");
+        base = supportingDocuments.length
+          ? supportingDocuments.reduce((sum, document) => sum + (numberValue(document, "totalSinImpuestos") ?? 0), 0)
+          : retenciones.reduce((sum, tax) => sum + (tax.base ?? 0), 0);
       }
       retencionRenta = 0;
       retencionIva = 0;
-      for (const tax of withholdingBlocks) {
+      for (const tax of withholdingTaxes) {
         const code = firstText(tax, "codigo");
         const withheld = numberValue(tax, "valorRetenido") ?? 0;
         if (code === "1") retencionRenta += withheld;
@@ -368,7 +415,9 @@ function analizarXmlTemporal(xml: string | null, accessKey: string | null): XmlP
       retencion = retencionRenta + retencionIva;
       iva = null;
     }
-    const invoiceTotal = numberValue(documentXml, "importeTotal");
+    const invoiceTotal = numberValue(documentXml, "importeTotal")
+      ?? numberValue(documentXml, "valorModificacion")
+      ?? numberValue(documentXml, "valorTotal");
     let totalNeto = retentionDocument
       ? (base === null ? null : base - retencion)
       : invoiceTotal ?? (base === null ? null : base + (iva ?? 0));
@@ -396,7 +445,20 @@ function analizarXmlTemporal(xml: string | null, accessKey: string | null): XmlP
           : null,
       }];
     });
+    if (productos.length === 0 && (code === "05" || rootType === "notaDebito")) {
+      productos.push(...elementsNamed(documentXml, "motivo").flatMap((reason) => {
+        const description = firstText(reason, "razon");
+        const amount = numberValue(reason, "valor");
+        return description ? [{
+          descripcion: description,
+          base: amount,
+          tarifa: null,
+          iva: null,
+        }] : [];
+      }));
+    }
     return {
+      tipoComprobante,
       compradorNombre,
       compradorIdentificacion,
       base,
@@ -406,6 +468,7 @@ function analizarXmlTemporal(xml: string | null, accessKey: string | null): XmlP
       retencionIva,
       totalNeto,
       impuestos: taxes.map((tax) => ({ ...tax, base: tax.base * sign, valor: tax.valor * sign })),
+      retenciones,
       productos,
     };
   } catch {
@@ -472,15 +535,6 @@ async function guardarCliente(token: string, userId: string, cliente: Omit<Clien
   });
   if (!response.ok) throw new Error("No se pudo guardar el cliente.");
   return response.json() as Promise<Cliente[]>;
-}
-
-async function cargarConsultasFacturador(token: string): Promise<ConsultaFacturador[]> {
-  const response = await fetch(
-    `${supabaseUrl}/rest/v1/consultas_facturador?select=id,contribuyente_id,periodo_inicio,periodo_fin,modalidad,estado,comprobantes_count,total_ventas,consultado_en,mensaje_error&order=consultado_en.desc&limit=20`,
-    { headers: { apikey: supabaseAnonKey, Authorization: ["Bearer ", token].join("") } },
-  );
-  if (!response.ok) throw new Error("No se pudo cargar el historial del Facturador.");
-  return response.json();
 }
 
 async function cargarSeguimientosClientes(token: string): Promise<SeguimientoCliente[]> {
@@ -711,7 +765,6 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
   const [sriResult, setSriResult] = useState<FacturadorResult | null>(null);
   const [sriError, setSriError] = useState("");
   const [sriLoading, setSriLoading] = useState(false);
-  const [sriHistory, setSriHistory] = useState<ConsultaFacturador[]>([]);
 
   // Filtros de visualización (después de cargar)
   const [viewMode, setViewMode] = useState<"month" | "semester" | "year">("month");
@@ -734,12 +787,6 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
   const [clientError, setClientError] = useState("");
   const [savingClient, setSavingClient] = useState(false);
   const [showContributorDetails, setShowContributorDetails] = useState(false);
-
-  useEffect(() => {
-    cargarConsultasFacturador(session.access_token)
-      .then(setSriHistory)
-      .catch(() => {});
-  }, [session.access_token]);
 
   const activeContributorId = sriContributorId || contribuyentes[0]?.id || "";
 
@@ -766,8 +813,9 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
   // Cuando se carga el resultado, seleccionar todos los meses por defecto
   useEffect(() => {
     if (sriResult && Object.keys(sriResult.monthly_totals).length > 0) {
-      const allMonths = Object.keys(sriResult.monthly_totals);
-      setSelectedMonths(allMonths);
+      const currentYearMonths = Object.keys(sriResult.monthly_totals)
+        .filter((month) => month.startsWith(`${fechaEcuador().year}-`));
+      setSelectedMonths(currentYearMonths);
     }
   }, [sriResult]);
 
@@ -891,7 +939,8 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
 
   function toggleAllMonths() {
     if (!sriResult) return;
-    const allMonths = Object.keys(sriResult.monthly_totals);
+    const allMonths = Object.keys(sriResult.monthly_totals)
+      .filter((month) => month.startsWith(`${fechaEcuador().year}-`));
     if (allMonths.every((month) => selectedMonths.includes(month))) {
       setSelectedMonths([]);
     } else {
@@ -903,7 +952,11 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
   const getFilteredTotals = () => {
     if (!sriResult) return { total: 0, displayData: [] as Array<{ key: string; label: string; amount: number; sublabel: string }> };
 
-    const monthlyTotals = sriResult.monthly_totals;
+    const currentYearPrefix = `${fechaEcuador().year}-`;
+    const monthlyTotals = Object.fromEntries(
+      Object.entries(sriResult.monthly_totals)
+        .filter(([month]) => month.startsWith(currentYearPrefix)),
+    );
     const monthNames = ["ENERO", "FEBRERO", "MARZO", "ABRIL", "MAYO", "JUNIO", "JULIO", "AGOSTO", "SEPTIEMBRE", "OCTUBRE", "NOVIEMBRE", "DICIEMBRE"];
     const currentYear = fechaEcuador().year;
 
@@ -946,6 +999,12 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
   };
 
   const filteredData = getFilteredTotals();
+  const comparisonMonths = new Set(
+    viewMode === "month"
+      ? selectedMonths
+      : Object.keys(sriResult?.monthly_totals ?? {})
+        .filter((month) => month.startsWith(`${fechaEcuador().year}-`)),
+  );
 
   async function refreshDashboardData() {
     setRefreshingData(true);
@@ -1077,6 +1136,8 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
   const purchaseSummary = {
     base: 0,
     iva: 0,
+    notaCreditoIva: 0,
+    notaDebitoIva: 0,
     retencionRenta: 0,
     retencionIva: 0,
     total: 0,
@@ -1106,6 +1167,8 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     accessKey: string | null,
     xml: string | null,
     contribuyenteRuc: string | null,
+    fechaEmision: string | null,
+    tipoComprobante: string | null,
     savedTaxes: Factura["facturas_impuestos"] = [],
     savedTotals: FacturaTotales | null = null,
   ) => {
@@ -1113,6 +1176,8 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     const preview = analizarXmlTemporal(xml, accessKey);
     registerBuyer(contribuyenteRuc, preview);
     if (!selectedAccessKeys.includes(accessKey)) return;
+    const monthKey = mesClaveDesdeFecha(fechaEmision);
+    if (sriResult && (!monthKey || !comparisonMonths.has(monthKey))) return;
     if (!xml && !savedTaxes.length && !savedTotals) return;
     summarizedAccessKeys.add(accessKey);
     const taxes = preview?.impuestos.length
@@ -1123,39 +1188,51 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
           base: Number(tax.base_imponible ?? 0),
           valor: Number(tax.valor ?? 0),
         }));
-    const isRetentionDocument = preview?.retencionRenta !== null
-      && preview?.retencionRenta !== undefined;
+    const documentType = preview?.tipoComprobante ?? tipoComprobante;
+    const isCreditNote = documentType === "NOTA_CREDITO" || accessKey.slice(8, 10) === "04";
+    const isDebitNote = documentType === "NOTA_DEBITO" || accessKey.slice(8, 10) === "05";
+    const isRetentionDocument = documentType === "RETENCION"
+      || accessKey.slice(8, 10) === "07"
+      || (preview?.retencionRenta !== null && preview?.retencionRenta !== undefined);
     const ivaBaseTaxes = taxes.some((tax) => tax.codigo === "2")
       ? taxes.filter((tax) => tax.codigo === "2")
       : taxes.filter((tax) => tax.codigo === null);
     const ivaTaxes = taxes.some((tax) => tax.codigo === "2")
       ? taxes.filter((tax) => tax.codigo === "2")
       : taxes.filter((tax) => tax.codigo === null && tax.tarifa > 0);
-    for (const tax of ivaBaseTaxes) {
-      const rateBaseCents = toCents(tax.base);
-      purchaseSummary.baseAtRate.set(
-        tax.tarifa,
-        (purchaseSummary.baseAtRate.get(tax.tarifa) ?? 0) + rateBaseCents,
-      );
+    const ivaTotal = ivaTaxes.reduce((sum, tax) => sum + toCents(tax.valor), 0);
+    if (isCreditNote || isDebitNote) {
+      if (isCreditNote) purchaseSummary.notaCreditoIva += Math.abs(ivaTotal);
+      if (isDebitNote) purchaseSummary.notaDebitoIva += Math.abs(ivaTotal);
     }
 
-    const taxBaseCents = ivaBaseTaxes.reduce((sum, tax) => sum + toCents(tax.base), 0);
-    const invoiceBase = isRetentionDocument
-      ? null
-      : ivaBaseTaxes.length ? taxBaseCents : preview?.base === null || preview?.base === undefined
+    if (!isCreditNote && !isDebitNote) {
+      for (const tax of ivaBaseTaxes) {
+        const rateBaseCents = toCents(tax.base);
+        purchaseSummary.baseAtRate.set(
+          tax.tarifa,
+          (purchaseSummary.baseAtRate.get(tax.tarifa) ?? 0) + rateBaseCents,
+        );
+      }
+
+      const taxBaseCents = ivaBaseTaxes.reduce((sum, tax) => sum + toCents(tax.base), 0);
+      const invoiceBase = isRetentionDocument
         ? null
-        : toCents(preview.base);
-    if (invoiceBase !== null) purchaseSummary.base += invoiceBase;
+        : ivaBaseTaxes.length ? taxBaseCents : preview?.base === null || preview?.base === undefined
+          ? null
+          : toCents(preview.base);
+      if (invoiceBase !== null) purchaseSummary.base += invoiceBase;
 
-    for (const tax of ivaTaxes) {
-      const rateIvaCents = toCents(tax.valor);
-      purchaseSummary.ivaAtRate.set(
-        tax.tarifa,
-        (purchaseSummary.ivaAtRate.get(tax.tarifa) ?? 0) + rateIvaCents,
-      );
-    }
-    if (!isRetentionDocument) {
-      purchaseSummary.iva += ivaTaxes.reduce((sum, tax) => sum + toCents(tax.valor), 0);
+      for (const tax of ivaTaxes) {
+        const rateIvaCents = toCents(tax.valor);
+        purchaseSummary.ivaAtRate.set(
+          tax.tarifa,
+          (purchaseSummary.ivaAtRate.get(tax.tarifa) ?? 0) + rateIvaCents,
+        );
+      }
+      if (!isRetentionDocument) {
+        purchaseSummary.iva += ivaTotal;
+      }
     }
 
     if (preview?.retencionRenta !== null && preview?.retencionRenta !== undefined) {
@@ -1169,7 +1246,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
       purchaseSummary.retencionIva += toCents(Number(savedTotals.retencion_iva));
     }
     const invoiceTotal = preview?.totalNeto ?? savedTotals?.importe_total ?? null;
-    if (invoiceTotal !== null && !isRetentionDocument) {
+    if (invoiceTotal !== null && !isRetentionDocument && !isCreditNote && !isDebitNote) {
       purchaseSummary.total += toCents(invoiceTotal);
     }
   };
@@ -1178,12 +1255,20 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
       factura.clave_acceso,
       factura.xml_original,
       factura.contribuyente_ruc,
+      factura.fecha_emision,
+      factura.tipo_comprobante,
       factura.facturas_impuestos,
       obtenerTotalesFactura(factura),
     );
   }
   for (const borrador of visibleBorradores) {
-    addPurchaseSummary(borrador.claveAcceso, borrador.xmlString, borrador.contribuyenteRuc);
+    addPurchaseSummary(
+      borrador.claveAcceso,
+      borrador.xmlString,
+      borrador.contribuyenteRuc,
+      borrador.fecha,
+      null,
+    );
   }
   const buyerForRuc = (ruc: string) => buyerByContributorRuc.get(ruc)
     ?? [...buyerByContributorRuc.values()].find((buyer) => (
@@ -1205,28 +1290,32 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     : selectedContributor?.ruc
       ? buyerForRuc(selectedContributor.ruc) ?? null
       : [...buyerByContributorRuc.values()][0] ?? null;
-  const purchaseRates = [...purchaseSummary.baseAtRate.keys()]
-    .sort((a, b) => a - b);
+  const purchaseRates = [0, 5, 8, 15].filter((rate) => (
+    purchaseSummary.baseAtRate.has(rate) || purchaseSummary.ivaAtRate.has(rate)
+  ));
   const allSelectableSelected = selectableAccessKeys.length > 0
     && selectableAccessKeys.every((key) => selectedAccessKeys.includes(key));
   const currentInvoices = sriResult?.invoices.filter((invoice) => !invoice.download_error) ?? [];
-  const salesBases = currentInvoices.reduce(
-    (total, invoice) => total + (invoice.analysis?.subtotal_0 ?? 0) + (invoice.analysis?.subtotal_iva ?? 0),
-    0,
+  const periodInvoices = currentInvoices.filter((invoice) => {
+    const monthKey = mesClaveDesdeFecha(invoice.date);
+    return monthKey !== null && comparisonMonths.has(monthKey);
+  });
+  const salesVatAvailable = Boolean(
+    sriResult
+      && sriResult.pagination_complete
+      && periodInvoices.length > 0
+      && currentInvoices.length === sriResult.invoices.length
+      && currentInvoices.every((invoice) => mesClaveDesdeFecha(invoice.date) !== null)
+      && periodInvoices.every((invoice) => (
+        typeof invoice.analysis?.valor_iva === "number"
+        && Number.isFinite(invoice.analysis.valor_iva)
+      )),
   );
-  const generatedVat = currentInvoices.reduce(
+  const generatedVat = periodInvoices.reduce(
     (total, invoice) => total + (invoice.analysis?.valor_iva ?? 0),
     0,
   );
-  const incomeWithholding = currentInvoices.reduce(
-    (total, invoice) => total + (invoice.analysis?.retencion_renta ?? 0),
-    0,
-  );
-  const vatWithholding = currentInvoices.reduce(
-    (total, invoice) => total + (invoice.analysis?.retencion_iva ?? 0),
-    0,
-  );
-  const taxBands = currentInvoices.flatMap((invoice) => invoice.analysis?.impuestos ?? []);
+  const taxBands = periodInvoices.flatMap((invoice) => invoice.analysis?.impuestos ?? []);
   const baseAtRate = (rate: number) => taxBands
     .filter((tax) => Number(tax.tarifa) === rate)
     .reduce((total, tax) => total + (tax.base_imponible ?? 0), 0);
@@ -1234,16 +1323,14 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     .filter((tax) => Number(tax.tarifa) === rate)
     .reduce((total, tax) => total + (tax.valor ?? 0), 0);
 
-  const comparativoEsAnual = false; // Simplificado para este contexto
-  const comparativoBaseCompras = purchaseSummary.base / 100;
-  const comparativoBaseVentas = sriResult ? salesBases : 0;
-  const comparativoRetencion = purchaseSummary.retencionIva / 100;
-  const comparativoEtiquetaRetencion = "Retención IVA";
   const comparativo = construirComparativo(
-    comparativoBaseCompras,
-    comparativoBaseVentas,
-    comparativoRetencion,
-    comparativoEtiquetaRetencion,
+    viewMode,
+    salesVatAvailable ? generatedVat : null,
+    purchaseSummary.iva / 100,
+    purchaseSummary.notaCreditoIva / 100,
+    purchaseSummary.notaDebitoIva / 100,
+    purchaseSummary.retencionIva / 100,
+    purchaseSummary.retencionRenta / 100,
   );
   const comparativoToneClass: Record<FilaComparativo["tono"], string> = {
     rose: "text-rose-700",
@@ -1435,14 +1522,14 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                           const accessKey = factura.clave_acceso;
                           const preview = analizarXmlTemporal(factura.xml_original, accessKey);
                           const savedTaxes = factura.facturas_impuestos ?? [];
-                          const taxes = savedTaxes.length
-                            ? savedTaxes.map((tax) => ({ ...tax, codigo: null }))
-                            : (preview?.impuestos ?? []).map((tax) => ({
+                          const taxes = preview?.impuestos.length
+                            ? preview.impuestos.map((tax) => ({
                                 codigo: tax.codigo,
                                 tarifa: tax.tarifa,
                                 base_imponible: tax.base,
                                 valor: tax.valor,
-                              }));
+                              }))
+                            : savedTaxes.map((tax) => ({ ...tax, codigo: null }));
                           const totals = obtenerTotalesFactura(factura);
                           const base = preview?.base ?? taxes.reduce((sum, tax) => sum + Number(tax.base_imponible ?? 0), 0);
                           const iva = preview?.iva ?? taxes.reduce((sum, tax) => sum + Number(tax.valor ?? 0), 0);
@@ -1459,18 +1546,20 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                             <td className="p-3 text-center"><input aria-label={`Seleccionar factura ${accessKey ?? factura.id}`} type="checkbox" disabled={!accessKey} checked={Boolean(accessKey && selectedAccessKeys.includes(accessKey))} onChange={(event) => accessKey && toggleInvoiceSelection(accessKey, event.target.checked)} /></td>
                             <td className="p-3 font-mono text-slate-600">{factura.fecha_emision ? formatearFecha(factura.fecha_emision) : formatearFecha(factura.guardado_en)}</td>
                             <td className="p-3 font-mono text-slate-700">{accessKey?.slice(24, 39) ?? "—"}</td>
-                            <td className="p-3"><span className="rounded bg-blue-100 px-2 py-1 text-[9px] font-bold text-blue-800">{factura.tipo_comprobante ?? tipoComprobanteDesdeClave(accessKey)}</span></td>
+                            <td className="p-3"><span className="rounded bg-blue-100 px-2 py-1 text-[9px] font-bold text-blue-800">{etiquetaTipoComprobante(preview?.tipoComprobante ?? factura.tipo_comprobante, accessKey)}</span></td>
                             <td className="p-3">
                               <span className="font-bold text-slate-800">{factura.razon_social ?? factura.nombre_guardado ?? "—"}</span>
                               <span className="block text-[10px] text-slate-500">{factura.ruc_emisor ?? factura.contribuyente_ruc ?? ""}</span>
                               {products.length > 0 && <ul className="mt-1 space-y-0.5 text-[9px] italic text-slate-500">{products.slice(0, 4).map((product, index) => <li key={`${factura.id}-summary-${index}`}>↳ {product.descripcion ?? "Concepto"} · {product.subtotal == null ? "" : formatearMonto(product.subtotal)}</li>)}</ul>}
                               {(preview?.productos.length ?? 0) > 0 && <ul className="mt-1 space-y-0.5 text-[9px] italic text-slate-500">{preview?.productos.slice(0, 4).map((product, index) => <li key={`${factura.id}-xml-product-${index}`}>↳ {product.descripcion}{product.tarifa === null ? "" : ` (${product.tarifa}%)`} · Base {product.base == null ? "—" : formatearMonto(product.base)} · IVA {product.iva == null ? "—" : formatearMonto(product.iva)}</li>)}</ul>}
                               {taxes.length > 0 && <div className="mt-1 flex flex-wrap gap-1">{taxes.map((tax, index) => <span key={`${factura.id}-rate-${tax.tarifa}-${index}`} className="rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-bold text-slate-600">{tax.codigo && tax.codigo !== "2" ? `Impuesto ${tax.codigo}` : "IVA"} {tax.tarifa}% · Base {formatearMonto(tax.base_imponible)} · Valor {formatearMonto(tax.valor)}</span>)}</div>}
+                              {preview?.retenciones.map((tax, index) => <span key={`${factura.id}-retencion-${tax.codigoRetencion ?? "sin-codigo"}-${index}`} className="mr-1 mt-1 inline-block rounded bg-amber-50 px-1.5 py-0.5 text-[9px] font-bold text-amber-800">Retención {tax.codigo === "1" ? "Renta" : tax.codigo === "2" ? "IVA" : tax.codigoRetencion ?? ""} · Base {tax.base == null ? "—" : formatearMonto(tax.base)} · {tax.porcentaje == null ? "" : `${tax.porcentaje}% · `}Valor {formatearMonto(tax.valor)}</span>)}
                               {factura.estado_analisis === "ANALIZADO" && <details className="mt-1">
                                 <summary className="cursor-pointer text-[9px] font-bold text-blue-700">Ver análisis y comprobante completo</summary>
                                 <div className="mt-2 space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-2">
                                   <p className="text-[10px] font-semibold text-slate-700">Bases e impuestos por tarifa</p>
                                   {taxes.length ? taxes.map((tax, index) => <p key={`${factura.id}-${tax.tarifa}-${index}`} className="flex justify-between gap-3 text-[10px] text-slate-700"><span>Base {tax.tarifa}%: {formatearMonto(tax.base_imponible)}</span><strong>Impuesto: {formatearMonto(tax.valor)}</strong></p>) : <p className="text-[10px] text-slate-500">El análisis no registró impuestos desglosados.</p>}
+                                  {preview?.retenciones.map((tax, index) => <p key={`${factura.id}-withholding-${tax.codigoRetencion ?? "sin-codigo"}-${index}`} className="flex justify-between gap-3 text-[10px] text-amber-800"><span>Retención {tax.codigo === "1" ? "Renta" : tax.codigo === "2" ? "IVA" : tax.codigoRetencion ?? ""} · Base {tax.base == null ? "—" : formatearMonto(tax.base)} · {tax.porcentaje == null ? "" : `${tax.porcentaje}%`}</span><strong>{formatearMonto(tax.valor)}</strong></p>)}
                                   <p className="text-[10px] text-slate-700">Retención renta: {formatearMonto(totals?.retencion_renta ?? 0)} · IVA: {formatearMonto(totals?.retencion_iva ?? 0)} · Total: {formatearMonto(totals?.importe_total ?? 0)}</p>
                                   <p className="text-[10px] font-bold text-slate-700">Productos / conceptos</p>
                                   {products.length ? <ul className="space-y-1 text-[10px] text-slate-700">{products.map((item, index) => <li key={`${factura.id}-detail-${index}`} className="border-t border-slate-200 pt-1">{item.descripcion ?? "Sin descripción"} · Cant. {item.cantidad ?? "—"} · Unit. {item.precio_unitario == null ? "—" : formatearMonto(item.precio_unitario)} · Subtotal {item.subtotal == null ? "—" : formatearMonto(item.subtotal)}</li>)}</ul> : <p className="text-[10px] text-slate-500">El análisis no registró productos.</p>}
@@ -1498,10 +1587,11 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                             </td>
                             <td className="p-3 font-mono text-slate-600">{borrador.fecha ?? "—"}</td>
                             <td className="p-3 font-mono text-slate-700">{accessKey?.slice(24, 39) ?? "—"}</td>
-                            <td className="p-3"><span className="rounded bg-blue-100 px-2 py-1 text-[9px] font-bold text-blue-800">{tipoComprobanteDesdeClave(accessKey)}</span></td>
+                            <td className="p-3"><span className="rounded bg-blue-100 px-2 py-1 text-[9px] font-bold text-blue-800">{etiquetaTipoComprobante(preview?.tipoComprobante ?? null, accessKey)}</span></td>
                             <td className="p-3"><span className="font-bold text-slate-800">{borrador.razonSocial ?? "Emisor no identificado"}</span><span className="block text-[10px] text-slate-500">{borrador.ruc ?? "RUC no disponible"}</span>
                               {preview?.productos.length ? <ul className="mt-1 space-y-0.5 text-[9px] italic text-slate-500">{preview.productos.slice(0, 4).map((product, index) => <li key={`${borrador.id}-product-${index}`}>↳ {product.descripcion}{product.tarifa === null ? "" : ` (IVA ${product.tarifa}%)`} · Base {product.base == null ? "—" : formatearMonto(product.base)} · IVA {product.iva == null ? "—" : formatearMonto(product.iva)}</li>)}</ul> : <span className="mt-1 block text-[9px] text-slate-500">{borrador.motivoFallo ?? (preview ? "Sin detalle de productos" : canAnalyze ? "No se pudo precargar el XML; el análisis validará su contenido" : "XML no disponible")}</span>}
                               {preview?.impuestos.map((tax, index) => <span key={`${borrador.id}-tax-${tax.codigo ?? "?"}-${tax.tarifa}-${index}`} className="mr-1 mt-1 inline-block rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-bold text-slate-600">{tax.codigo && tax.codigo !== "2" ? `Impuesto ${tax.codigo}` : "IVA"} {tax.tarifa}% · Base {formatearMonto(tax.base)} · Valor {formatearMonto(tax.valor)}</span>)}
+                              {preview?.retenciones.map((tax, index) => <span key={`${borrador.id}-retencion-${tax.codigoRetencion ?? "sin-codigo"}-${index}`} className="mr-1 mt-1 inline-block rounded bg-amber-50 px-1.5 py-0.5 text-[9px] font-bold text-amber-800">Retención {tax.codigo === "1" ? "Renta" : tax.codigo === "2" ? "IVA" : tax.codigoRetencion ?? ""} · Base {tax.base == null ? "—" : formatearMonto(tax.base)} · {tax.porcentaje == null ? "" : `${tax.porcentaje}% · `}Valor {formatearMonto(tax.valor)}</span>)}
                             </td>
                             <td className="p-3 text-right font-mono">{preview?.base == null ? "—" : formatearMonto(preview.base)}</td>
                             <td className="p-3 text-right font-mono text-purple-700">{preview?.iva == null ? "—" : formatearMonto(preview.iva)}</td>
@@ -1730,7 +1820,6 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                       </div>
                     </div>
                   )}
-                  {sriHistory.length > 0 && <div className="border-t border-slate-200 pt-4"><h3 className="text-xs font-bold text-slate-700">Historial de consultas</h3><div className="mt-2 max-h-48 overflow-auto"><table className="w-full min-w-[580px] text-left text-xs"><thead className="sticky top-0 bg-slate-100 uppercase text-slate-500"><tr><th className="p-2">Periodo</th><th className="p-2">Modalidad</th><th className="p-2">Estado</th><th className="p-2">Facturas visibles</th><th className="p-2 text-right">Ventas visibles</th></tr></thead><tbody className="divide-y divide-slate-200">{sriHistory.map((consulta) => <tr key={consulta.id}><td className="p-2">{consulta.periodo_inicio} — {consulta.periodo_fin}</td><td className="p-2">{consulta.modalidad}</td><td className="p-2">{consulta.estado}{consulta.mensaje_error && <span className="block text-rose-700">{consulta.mensaje_error}</span>}</td><td className="p-2">{consulta.comprobantes_count}</td><td className="p-2 text-right">{formatearMonto(consulta.total_ventas)}</td></tr>)}</tbody></table></div></div>}
                 </section>
               )}
             </div>
@@ -1748,10 +1837,16 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
               <section className="rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
                 <h3 className="border-b border-slate-100 pb-2 text-xs font-bold uppercase text-slate-400">Comparativo del Periodo</h3>
                 <dl className="mt-2 space-y-2 text-xs">
-                  <div className="flex justify-between"><dt className="text-slate-600">Base Compras:</dt><dd className="font-bold">{formatearMonto(comparativoBaseCompras)}</dd></div>
-                  <div className="flex justify-between"><dt className="text-slate-600">Base Ventas:</dt><dd className="font-bold">{sriResult ? formatearMonto(comparativoBaseVentas) : "$0.00"}</dd></div>
-                  <div className="flex justify-between"><dt className="text-slate-600">Retención IVA:</dt><dd className="font-bold text-amber-700">{formatearMonto(comparativoRetencion)}</dd></div>
+                  {comparativo.filas.map((fila) => (
+                    <div key={fila.etiqueta} className="flex justify-between gap-3">
+                      <dt className="text-slate-600">{fila.etiqueta}:</dt>
+                      <dd className={`text-right font-bold ${comparativoToneClass[fila.tono]}`}>
+                        {fila.monto === null ? "No disponible" : formatearMonto(fila.monto)}
+                      </dd>
+                    </div>
+                  ))}
                 </dl>
+                {comparativo.nota && <p className="mt-3 rounded-lg bg-blue-50 p-2 text-[10px] leading-relaxed text-blue-800">{comparativo.nota}</p>}
               </section>
 
               <section className="rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
@@ -1759,14 +1854,9 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                 <dl className="mt-2 space-y-1.5 text-xs">
                   {purchaseRates.map((rate) => <Fragment key={rate}>
                     <div className="flex justify-between"><dt className="text-slate-600">Subtotal {rate}%:</dt><dd className="font-bold">{documentMode === "purchases" ? formatearCentavos(purchaseSummary.baseAtRate.get(rate) ?? 0) : sriResult ? formatearMonto(baseAtRate(rate)) : "$0.00"}</dd></div>
-                    {rate > 0 && <div className="flex justify-between"><dt className="text-slate-600">IVA {rate}%:</dt><dd className="font-bold text-purple-700">{documentMode === "purchases" ? formatearCentavos(purchaseSummary.ivaAtRate.get(rate) ?? 0) : sriResult ? formatearMonto(vatAtRate(rate)) : "$0.00"}</dd></div>}
+                    <div className="flex justify-between"><dt className="text-slate-600">IVA {rate}%:</dt><dd className="font-bold text-purple-700">{documentMode === "purchases" ? formatearCentavos(purchaseSummary.ivaAtRate.get(rate) ?? 0) : sriResult ? formatearMonto(vatAtRate(rate)) : "$0.00"}</dd></div>
                   </Fragment>)}
                 </dl>
-                <div className="mt-3 space-y-1.5 rounded-lg border border-amber-100 bg-amber-50/50 p-2">
-                  <p className="text-xs font-bold uppercase text-amber-800">Retenciones SRI</p>
-                  <p className="flex justify-between text-xs"><span>Retención Renta:</span><strong className="text-amber-700">{documentMode === "purchases" ? formatearCentavos(purchaseSummary.retencionRenta) : sriResult ? formatearMonto(incomeWithholding) : "$0.00"}</strong></p>
-                  <p className="flex justify-between text-xs"><span>Retención IVA:</span><strong className="text-amber-700">{documentMode === "purchases" ? formatearCentavos(purchaseSummary.retencionIva) : sriResult ? formatearMonto(vatWithholding) : "$0.00"}</strong></p>
-                </div>
                 <div className="mt-3 flex items-center justify-between rounded-lg border border-slate-200 bg-slate-100 p-3 text-sm font-black">
                   <span>TOTAL:</span>
                   <span className="text-blue-600">{formatearCentavos(purchaseSummary.total)}</span>
@@ -1849,50 +1939,71 @@ function formatearCentavos(value: number) {
   return formatearMonto(value / 100);
 }
 
-type FilaComparativo = { etiqueta: string; monto: number; tono: "rose" | "emerald" | "slate" };
+type FilaComparativo = { etiqueta: string; monto: number | null; tono: "rose" | "emerald" | "slate" };
 type ResultadoComparativo = { filas: FilaComparativo[]; nota: string | null };
 
 function construirComparativo(
-  baseCompras: number,
-  baseVentas: number,
-  retencion: number,
-  etiquetaRetencion: string,
+  modo: "month" | "semester" | "year",
+  ivaVentas: number | null,
+  ivaCompras: number,
+  notaCreditoIva: number,
+  notaDebitoIva: number,
+  retencionIva: number,
+  retencionRenta: number,
 ): ResultadoComparativo {
-  const diferenciaBase = baseVentas - baseCompras;
-
-  if (diferenciaBase > 0) {
-    const retencionUsada = Math.min(retencion, diferenciaBase);
-    const valorAPagarFinal = diferenciaBase - retencionUsada;
-    const retencionSobrante = retencion - retencionUsada;
-
-    if (valorAPagarFinal > 0) {
-      return { filas: [{ etiqueta: "Valor a pagar", monto: valorAPagarFinal, tono: "rose" }], nota: null };
-    }
-    const filas: FilaComparativo[] = [{ etiqueta: "Valor a pagar", monto: 0, tono: "slate" }];
-    if (retencionSobrante > 0) {
-      filas.push({ etiqueta: `${etiquetaRetencion} recuperable`, monto: retencionSobrante, tono: "emerald" });
-    }
+  if (modo === "year") {
     return {
-      filas,
-      nota: retencionSobrante > 0 ? "Recuperable en los próximos 6 meses, a decisión del contador." : null,
+      filas: [{ etiqueta: "Retenciones de renta acumuladas", monto: retencionRenta, tono: "slate" }],
+      nota: "Se muestra únicamente el acumulado de retenciones de renta; no se estima impuesto a la renta.",
     };
   }
 
-  const creditoArrastre = Math.abs(diferenciaBase);
-  const hayVentasRegistradas = baseVentas > 0;
-  const filas: FilaComparativo[] = [];
-  if (hayVentasRegistradas) {
-    filas.push({ etiqueta: "Crédito tributario (se arrastra)", monto: creditoArrastre, tono: "slate" });
+  const filas: FilaComparativo[] = [
+    { etiqueta: "IVA de ventas", monto: ivaVentas, tono: "slate" },
+    { etiqueta: "IVA de compras seleccionadas", monto: ivaCompras, tono: "slate" },
+  ];
+  if (notaCreditoIva > 0) {
+    filas.push({
+      etiqueta: "Ajuste nota de crédito (resta compras)",
+      monto: -notaCreditoIva,
+      tono: "emerald",
+    });
   }
-  if (retencion > 0) {
-    filas.push({ etiqueta: `${etiquetaRetencion} recuperable`, monto: retencion, tono: "emerald" });
+  if (notaDebitoIva > 0) {
+    filas.push({
+      etiqueta: "Ajuste nota de débito (suma compras)",
+      monto: notaDebitoIva,
+      tono: "rose",
+    });
   }
+  const ivaComprasAjustado = ivaCompras - notaCreditoIva + notaDebitoIva;
+  filas.push({
+    etiqueta: "IVA de compras ajustado",
+    monto: ivaComprasAjustado,
+    tono: "slate",
+  });
+  filas.push({
+    etiqueta: "Retenciones de IVA",
+    monto: retencionIva,
+    tono: "slate",
+  });
+
+  if (ivaVentas === null) {
+    filas.push({ etiqueta: "Resultado neto estimado", monto: null, tono: "slate" });
+    return {
+      filas,
+      nota: "No se calcula un valor a pagar o crédito estimado porque el Facturador no entregó un desglose completo del IVA de ventas.",
+    };
+  }
+
+  const netVat = ivaVentas - ivaComprasAjustado - retencionIva;
+  filas.push(netVat > 0
+    ? { etiqueta: "Posible IVA a pagar", monto: netVat, tono: "rose" }
+    : netVat < 0
+      ? { etiqueta: "Crédito estimado", monto: Math.abs(netVat), tono: "emerald" }
+      : { etiqueta: "IVA neto estimado", monto: 0, tono: "slate" });
   return {
     filas,
-    nota: !hayVentasRegistradas
-      ? "Aún no hay ventas registradas en este periodo para comparar."
-      : retencion > 0
-        ? "Recuperable en los próximos 6 meses, a decisión del contador."
-        : null,
+    nota: "Estimación referencial basada en los comprobantes seleccionados; validar con el contador.",
   };
 }

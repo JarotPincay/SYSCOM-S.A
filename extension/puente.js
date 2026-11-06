@@ -16,6 +16,29 @@ function detectarClienteIdentificacion(xmlTexto) {
   return null;
 }
 
+function extraerXmlComprobante(respuesta) {
+  const source = respuesta.trim();
+  if (!source) return null;
+
+  const documentXml = new DOMParser().parseFromString(source, 'application/xml');
+  if (documentXml.getElementsByTagName('parsererror').length) return null;
+
+  const root = documentXml.documentElement;
+  if (['factura', 'notaCredito', 'notaDebito', 'liquidacionCompra', 'comprobanteRetencion', 'guiaRemision'].includes(root.localName)) {
+    return source;
+  }
+
+  const comprobante = [...documentXml.getElementsByTagName('*')]
+    .find((element) => element.localName === 'comprobante');
+  const embeddedXml = comprobante?.textContent?.trim()
+    .replace(/^<!\[CDATA\[([\s\S]*)\]\]>$/, '$1')
+    .trim();
+  if (!embeddedXml?.startsWith('<')) return null;
+
+  const embeddedDocument = new DOMParser().parseFromString(embeddedXml, 'application/xml');
+  return embeddedDocument.getElementsByTagName('parsererror').length ? null : embeddedXml;
+}
+
 window.addEventListener('message', async (e) => {
   if (e.data?.tipo !== 'SYSCONSA_SUBMIT_INTERCEPTADO') return;
 
@@ -33,55 +56,41 @@ window.addEventListener('message', async (e) => {
     });
 
     const texto = await res.text();
-    const esXmlValido =
-      texto.trim().startsWith('<?xml') && texto.includes('<estado>');
+    const respuestaXml = new DOMParser().parseFromString(texto, 'application/xml');
+    const estado = [...respuestaXml.getElementsByTagName('*')]
+      .find((element) => element.localName === 'estado')
+      ?.textContent?.trim();
 
-    if (esXmlValido) {
-      const estadoMatch = texto.match(/<estado>([\s\S]*?)<\/estado>/);
-
-      if (estadoMatch && estadoMatch[1].trim() === 'AUTORIZADO') {
-        const compMatch = texto.match(
-          /<comprobante>([\s\S]*?)<\/comprobante>/
-        );
-
-        const xmlFactura = compMatch
-          ? compMatch[1]
-              .replace(/&lt;/g, '<')
-              .replace(/&gt;/g, '>')
-              .replace(/&quot;/g, '"')
-              .replace(/&apos;/g, "'")
-              .replace(/&amp;/g, '&')
-          : null;
-
-        window.postMessage(
-          {
-            tipo: 'SYSCONSA_XML_LISTO',
-            xmlString: xmlFactura,
-            motivoFallo: xmlFactura
-              ? null
-              : 'SIN_COMPROBANTE_EN_RESPUESTA',
-            clienteIdentificacion: xmlFactura
-              ? detectarClienteIdentificacion(xmlFactura)
-              : null
-          },
-          '*'
-        );
-      } else {
-        window.postMessage(
-          {
-            tipo: 'SYSCONSA_XML_LISTO',
-            xmlString: null,
-            motivoFallo: 'NO_AUTORIZADO'
-          },
-          '*'
-        );
-      }
-    } else {
+    if (respuestaXml.getElementsByTagName('parsererror').length) {
       window.postMessage(
         {
           tipo: 'SYSCONSA_XML_LISTO',
           xmlString: null,
           motivoFallo: 'RESPUESTA_INESPERADA'
+        },
+        '*'
+      );
+    } else if (estado !== 'AUTORIZADO') {
+      window.postMessage(
+        {
+          tipo: 'SYSCONSA_XML_LISTO',
+          xmlString: null,
+          motivoFallo: 'NO_AUTORIZADO'
+        },
+        '*'
+      );
+    } else {
+      const xmlFactura = extraerXmlComprobante(texto);
+      window.postMessage(
+        {
+          tipo: 'SYSCONSA_XML_LISTO',
+          xmlString: xmlFactura,
+          motivoFallo: xmlFactura
+            ? null
+            : 'SIN_COMPROBANTE_EN_RESPUESTA',
+          clienteIdentificacion: xmlFactura
+            ? detectarClienteIdentificacion(xmlFactura)
+            : null
         },
         '*'
       );

@@ -18,8 +18,29 @@ import xmltodict
 
 
 def xml_a_json_dinamico(xml_string: str) -> dict:
-    """Convierte cualquier XML del SRI a un dict de Python, sin asumir estructura fija."""
-    return xmltodict.parse(xml_string, dict_constructor=dict)
+    """Parsea XML SRI y extrae el comprobante si viene en una autorización/CDATA."""
+    contenido = xml_string.strip()
+    for _ in range(3):
+        if contenido.startswith('<![CDATA[') and contenido.endswith(']]>'):
+            contenido = contenido[9:-3].strip()
+
+        resultado = xmltodict.parse(contenido, dict_constructor=dict)
+        if not isinstance(resultado, dict) or not resultado:
+            return resultado
+
+        raiz = next(iter(resultado)).split(':')[-1]
+        if raiz != 'autorizacion':
+            return resultado
+
+        autorizacion = resultado[raiz]
+        comprobante = autorizacion.get('comprobante') if isinstance(autorizacion, dict) else None
+        if isinstance(comprobante, list):
+            comprobante = next((item for item in comprobante if isinstance(item, str) and item.strip()), None)
+        if not isinstance(comprobante, str) or not comprobante.strip():
+            return resultado
+        contenido = comprobante.strip()
+
+    return xmltodict.parse(contenido, dict_constructor=dict)
 
 
 def buscar_todos(nodo: Any, tag: str) -> List[Any]:
@@ -73,25 +94,81 @@ def _tarifa_impuesto(bloque: Any) -> float:
     return tarifas_por_codigo.get(codigo, 0.0)
 
 
+def _raiz_comprobante(xml_json: dict) -> str:
+    return next(iter(xml_json), '').split(':')[-1]
+
+
+def _contenido_comprobante(xml_json: dict) -> dict:
+    if not isinstance(xml_json, dict) or not xml_json:
+        return {}
+    contenido = next(iter(xml_json.values()))
+    return contenido if isinstance(contenido, dict) else {}
+
+
+def _tipo_comprobante(xml_json: dict) -> str:
+    tipos = {
+        'factura': 'FACTURA',
+        'notaCredito': 'NOTA_CREDITO',
+        'notaDebito': 'NOTA_DEBITO',
+        'liquidacionCompra': 'LIQUIDACION_COMPRA',
+        'comprobanteRetencion': 'RETENCION',
+        'guiaRemision': 'GUIA_REMISION',
+    }
+    return tipos.get(_raiz_comprobante(xml_json), 'FACTURA')
+
+
+def _bloques_impuesto(xml_json: dict) -> List[Any]:
+    contenido = _contenido_comprobante(xml_json)
+    seccion_nombre = {
+        'FACTURA': 'infoFactura',
+        'NOTA_CREDITO': 'infoNotaCredito',
+        'NOTA_DEBITO': 'infoNotaDebito',
+        'LIQUIDACION_COMPRA': 'infoLiquidacionCompra',
+    }.get(_tipo_comprobante(xml_json))
+    seccion = contenido.get(seccion_nombre, {}) if seccion_nombre else {}
+    if not isinstance(seccion, dict):
+        return []
+
+    total_con_impuestos = seccion.get('totalConImpuestos')
+    if total_con_impuestos is not None:
+        return buscar_todos(total_con_impuestos, 'totalImpuesto')
+    impuestos = seccion.get('impuestos')
+    return buscar_todos(impuestos, 'impuesto') if impuestos is not None else []
+
+
 def es_retencion(xml_json: dict) -> bool:
-    return buscar_uno(xml_json, 'comprobanteRetencion') is not None
+    return _tipo_comprobante(xml_json) == 'RETENCION'
 
 
 def analizar_factura(xml_json: dict) -> dict:
-    """Extrae totales de una FACTURA (o nota de crédito/débito, que comparten
-    la misma forma de <totalImpuesto> y <detalle>), buscando tags dinámicamente."""
+    """Extrae totales de facturas, notas y liquidaciones de compra."""
     errores: List[str] = []
+    contenido = _contenido_comprobante(xml_json)
+    tipo = _tipo_comprobante(xml_json)
+    seccion_nombre = {
+        'FACTURA': 'infoFactura',
+        'NOTA_CREDITO': 'infoNotaCredito',
+        'NOTA_DEBITO': 'infoNotaDebito',
+        'LIQUIDACION_COMPRA': 'infoLiquidacionCompra',
+    }.get(tipo)
+    seccion = contenido.get(seccion_nombre, {}) if seccion_nombre else {}
+    if not isinstance(seccion, dict):
+        seccion = {}
 
-    importe_total = _a_decimal(buscar_uno(xml_json, 'importeTotal'))
+    total_tag = {
+        'NOTA_CREDITO': 'valorModificacion',
+        'NOTA_DEBITO': 'valorTotal',
+    }.get(tipo, 'importeTotal')
+    importe_total = _a_decimal(buscar_uno(seccion, total_tag))
     if importe_total is None:
-        errores.append('importeTotal no encontrado o inválido')
+        errores.append(f'{total_tag} no encontrado o inválido')
 
     subtotal_0 = 0.0
     subtotal_iva = 0.0
     valor_iva = 0.0
     impuestos_por_tarifa = {}
 
-    bloques_impuesto = buscar_todos(xml_json, 'totalImpuesto')
+    bloques_impuesto = _bloques_impuesto(xml_json)
     for bloque in bloques_impuesto:
         base = _a_decimal(buscar_uno(bloque, 'baseImponible')) or 0.0
         val = _a_decimal(buscar_uno(bloque, 'valor')) or 0.0
@@ -112,12 +189,26 @@ def analizar_factura(xml_json: dict) -> dict:
         cant = _a_decimal(buscar_uno(d, 'cantidad'))
         precio = _a_decimal(buscar_uno(d, 'precioUnitario'))
         if desc is not None:
+            subtotal = _a_decimal(buscar_uno(d, 'precioTotalSinImpuesto'))
+            if subtotal is None and cant is not None and precio is not None:
+                subtotal = round(cant * precio, 2)
             productos.append({
                 'descripcion': str(desc).strip(),
                 'cantidad': cant,
                 'precio_unitario': precio,
-                'subtotal': round(cant * precio, 2) if cant is not None and precio is not None else None,
+                'subtotal': subtotal,
             })
+    if tipo == 'NOTA_DEBITO' and not productos:
+        for motivo in buscar_todos(contenido, 'motivo'):
+            razon = buscar_uno(motivo, 'razon')
+            valor = _a_decimal(buscar_uno(motivo, 'valor'))
+            if razon is not None:
+                productos.append({
+                    'descripcion': str(razon).strip(),
+                    'cantidad': None,
+                    'precio_unitario': None,
+                    'subtotal': valor,
+                })
 
     return {
         'importe_total': importe_total,
@@ -144,7 +235,14 @@ def analizar_retencion(xml_json: dict) -> dict:
     retencion_renta = 0.0
     retencion_iva = 0.0
 
-    bloques = buscar_todos(xml_json, 'impuesto')
+    contenido = _contenido_comprobante(xml_json)
+    bloques = buscar_todos(contenido, 'retencion')
+    if not bloques:
+        bloques = [
+            bloque
+            for bloque in buscar_todos(contenido, 'impuesto')
+            if buscar_uno(bloque, 'valorRetenido') is not None
+        ]
     for bloque in bloques:
         codigo = buscar_uno(bloque, 'codigo')
         valor = _a_decimal(buscar_uno(bloque, 'valorRetenido')) or 0.0
@@ -173,7 +271,7 @@ def analizar_xml(xml_string: str) -> dict:
     """Punto de entrada único: detecta el tipo de comprobante y lo analiza,
     sin importar la versión de esquema del XML."""
     xml_json = xml_a_json_dinamico(xml_string)
-    tipo = 'RETENCION' if es_retencion(xml_json) else 'FACTURA'
+    tipo = _tipo_comprobante(xml_json)
     resultado = analizar_retencion(xml_json) if tipo == 'RETENCION' else analizar_factura(xml_json)
     resultado['tipo'] = tipo
     resultado['xml_parseado'] = xml_json
