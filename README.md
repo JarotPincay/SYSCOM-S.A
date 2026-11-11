@@ -54,6 +54,10 @@ comprobante.
 supabase db push
 ```
 
+La migración `20261110120000_clientes_tipo_declaracion.sql` agrega el tipo de
+declaración mensual, semestral o anual a la gestión de clientes y es necesaria
+para guardar clientes desde el formulario actualizado.
+
 La migración `20260928000000_temporales_sri_siete_dias.sql` configura la
 limpieza horaria de comprobantes temporales con más de 7 días. Los comprobantes
 seleccionados para seguimiento no se eliminan con esa limpieza.

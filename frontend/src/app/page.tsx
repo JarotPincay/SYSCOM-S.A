@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, Fragment, useCallback, useEffect, useState } from "react";
+import { FormEvent, Fragment, useCallback, useEffect, useRef, useState } from "react";
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL ?? "";
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? "";
@@ -98,7 +98,7 @@ type Cliente = {
   razon_social: string;
   correo: string | null;
   telefono: string | null;
-  dia_limite_declaracion: number | null;
+  tipo_declaracion: "mensual" | "semestral" | "anual";
   notas: string | null;
   activo: boolean;
 };
@@ -172,6 +172,91 @@ function fechaEcuador() {
     month: Number(parts.find((part) => part.type === "month")?.value),
     day: Number(parts.find((part) => part.type === "day")?.value),
   };
+}
+
+type FechaDeclaracion = { fecha: string; periodoInicio: string; periodoFin: string };
+
+function fechaIsoDesdeUTC(year: number, month: number, day: number) {
+  return new Date(Date.UTC(year, month - 1, day)).toISOString().slice(0, 10);
+}
+
+function novenoDigitoRuc(ruc: string | null) {
+  const digits = ruc?.replace(/\D/g, "") ?? "";
+  return digits.length === 10 || digits.length === 13 ? Number(digits[8]) : null;
+}
+
+function fechaMaximaDeclaracion(
+  tipo: Cliente["tipo_declaracion"],
+  ruc: string | null,
+  hoy = fechaEcuador(),
+): FechaDeclaracion | null {
+  const digito = novenoDigitoRuc(ruc);
+  if (digito === null || !Number.isInteger(digito)) return null;
+  const dia = digito === 0 ? 28 : digito * 2 + 8;
+  const hoyUtc = Date.UTC(hoy.year, hoy.month - 1, hoy.day);
+  const periodo = (year: number, month: number) => ({
+    periodoInicio: fechaIsoDesdeUTC(year, month, 1),
+    periodoFin: fechaIsoDesdeUTC(year, month + 1, 0),
+  });
+
+  if (tipo === "mensual") {
+    let year = hoy.year;
+    let month = hoy.month;
+    if (hoy.day > dia) {
+      month += 1;
+      if (month > 12) {
+        month = 1;
+        year += 1;
+      }
+    }
+    const declaredMonth = month === 1 ? 12 : month - 1;
+    const declaredYear = month === 1 ? year - 1 : year;
+    return {
+      fecha: fechaIsoDesdeUTC(year, month, dia),
+      ...periodo(declaredYear, declaredMonth),
+    };
+  }
+
+  if (tipo === "semestral") {
+    const candidates = [
+      { year: hoy.year, month: 1, periodYear: hoy.year - 1, periodMonth: 7 },
+      { year: hoy.year, month: 7, periodYear: hoy.year, periodMonth: 1 },
+      { year: hoy.year + 1, month: 1, periodYear: hoy.year, periodMonth: 7 },
+    ];
+    const next = candidates.find(({ year, month }) => (
+      Date.UTC(year, month - 1, dia) >= hoyUtc
+    ));
+    if (!next) return null;
+    const startMonth = next.periodMonth;
+    const endMonth = startMonth + 5;
+    return {
+      fecha: fechaIsoDesdeUTC(next.year, next.month, dia),
+      periodoInicio: fechaIsoDesdeUTC(next.periodYear, startMonth, 1),
+      periodoFin: fechaIsoDesdeUTC(next.periodYear, endMonth + 1, 0),
+    };
+  }
+
+  const digits = ruc?.replace(/\D/g, "") ?? "";
+  const thirdDigit = Number(digits[2]);
+  const annualMonth = digits.length === 13 && thirdDigit === 6
+    ? 5
+    : digits.length === 13 && thirdDigit === 9
+      ? 4
+      : 3;
+  const annualDay = digits.length === 13 && thirdDigit === 6 ? 20 : dia;
+  const year = hoy.month < annualMonth || (hoy.month === annualMonth && hoy.day <= annualDay)
+    ? hoy.year
+    : hoy.year + 1;
+  return {
+    fecha: fechaIsoDesdeUTC(year, annualMonth, annualDay),
+    periodoInicio: fechaIsoDesdeUTC(year - 1, 1, 1),
+    periodoFin: fechaIsoDesdeUTC(year - 1, 12, 31),
+  };
+}
+
+function diasHastaFecha(fecha: string, hoy = fechaEcuador()) {
+  const [year, month, day] = fecha.split("-").map(Number);
+  return Math.round((Date.UTC(year, month - 1, day) - Date.UTC(hoy.year, hoy.month - 1, hoy.day)) / 86_400_000);
 }
 
 function ayerEcuadorISO() {
@@ -284,6 +369,45 @@ function etiquetaTipoComprobante(tipo: string | null, claveAcceso: string | null
     GUIA_REMISION: "Guía de remisión",
   };
   return tipos[tipo] ?? tipo;
+}
+
+function claseTipoComprobante(tipo: string | null, claveAcceso: string | null) {
+  const codigo = claveAcceso?.slice(8, 10);
+  const normalizedType = tipo?.toUpperCase() ?? "";
+  if (codigo === "04" || normalizedType.includes("CREDITO")) return "bg-rose-100 text-rose-800";
+  if (codigo === "05" || normalizedType.includes("DEBITO")) return "bg-orange-100 text-orange-800";
+  if (codigo === "07" || normalizedType.includes("RETENCION")) return "bg-amber-100 text-amber-800";
+  if (codigo === "03" || normalizedType.includes("LIQUIDACION")) return "bg-violet-100 text-violet-800";
+  return "bg-blue-100 text-blue-800";
+}
+
+function actividadesEconomicas(contribuyente: Contribuyente | undefined) {
+  if (!contribuyente) return [];
+  const activities = new Set<string>();
+  const addActivity = (value: unknown) => {
+    if (typeof value === "string" && value.trim()) {
+      activities.add(value.trim());
+    } else if (Array.isArray(value)) {
+      value.forEach(addActivity);
+    } else if (value && typeof value === "object") {
+      const item = value as Record<string, unknown>;
+      addActivity(item.actividadEconomica);
+      addActivity(item.descripcion);
+      addActivity(item.nombre);
+    }
+  };
+  addActivity(contribuyente.actividad_principal);
+  const official = contribuyente.datos_oficiales ?? {};
+  addActivity(official.actividadesEconomicas);
+  addActivity(official.actividadesEconomicasAdicionales);
+  addActivity(official.actividades);
+  return [...activities];
+}
+
+function normalizarTelefonoEcuador(value: string) {
+  const digits = value.replace(/\D/g, "");
+  const localDigits = (digits.startsWith("593") ? digits.slice(3) : digits).replace(/^0/, "");
+  return localDigits ? `+593 ${localDigits}` : "+593 ";
 }
 
 function obtenerTotalesFactura(factura: Factura): FacturaTotales | null {
@@ -515,14 +639,17 @@ async function cargarBorradores(token: string): Promise<Borrador[]> {
 
 async function cargarClientes(token: string): Promise<Cliente[]> {
   const response = await fetch(
-    `${supabaseUrl}/rest/v1/clientes?select=id,contribuyente_id,ruc,razon_social,correo,telefono,dia_limite_declaracion,notas,activo&order=razon_social.asc`,
+    `${supabaseUrl}/rest/v1/clientes?select=id,contribuyente_id,ruc,razon_social,correo,telefono,tipo_declaracion,notas,activo&order=razon_social.asc`,
     { headers: { apikey: supabaseAnonKey, Authorization: ["Bearer ", token].join("") } },
   );
-  if (!response.ok) throw new Error("No se pudieron cargar los clientes.");
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`No se pudieron cargar los clientes: ${detail || response.statusText}`);
+  }
   return response.json();
 }
 
-async function guardarCliente(token: string, userId: string, cliente: Omit<Cliente, "id" | "activo">) {
+async function guardarCliente(token: string, userId: string, cliente: Omit<Cliente, "id" | "activo">): Promise<Cliente> {
   const response = await fetch(supabaseUrl + "/rest/v1/clientes?on_conflict=usuario_id,ruc", {
     method: "POST",
     headers: {
@@ -533,8 +660,18 @@ async function guardarCliente(token: string, userId: string, cliente: Omit<Clien
     },
     body: JSON.stringify({ ...cliente, usuario_id: userId, activo: true, actualizado_en: new Date().toISOString() }),
   });
-  if (!response.ok) throw new Error("No se pudo guardar el cliente.");
-  return response.json() as Promise<Cliente[]>;
+  if (!response.ok) {
+    const detail = await response.text();
+    if (detail.includes("PGRST204") && detail.includes("tipo_declaracion")) {
+      throw new Error(
+        "Supabase aún no tiene la columna tipo_declaracion. Aplica la migración supabase/migrations/20261110120000_clientes_tipo_declaracion.sql y vuelve a intentar.",
+      );
+    }
+    throw new Error(`No se pudo guardar el cliente: ${detail || response.statusText}`);
+  }
+  const saved = await response.json() as Cliente[];
+  if (!saved[0]) throw new Error("Supabase no devolvió el cliente guardado.");
+  return saved[0];
 }
 
 async function cargarSeguimientosClientes(token: string): Promise<SeguimientoCliente[]> {
@@ -544,6 +681,33 @@ async function cargarSeguimientosClientes(token: string): Promise<SeguimientoCli
   );
   if (!response.ok) throw new Error("No se pudieron cargar los seguimientos.");
   return response.json();
+}
+
+async function guardarSeguimientoCliente(
+  token: string,
+  userId: string,
+  seguimiento: Omit<SeguimientoCliente, "id">,
+): Promise<SeguimientoCliente> {
+  const response = await fetch(
+    `${supabaseUrl}/rest/v1/clientes_seguimiento?on_conflict=cliente_id,tipo_declaracion,periodo_inicio,periodo_fin`,
+    {
+      method: "POST",
+      headers: {
+        apikey: supabaseAnonKey,
+        Authorization: ["Bearer ", token].join(""),
+        "Content-Type": "application/json",
+        Prefer: "resolution=merge-duplicates,return=representation",
+      },
+      body: JSON.stringify({ ...seguimiento, usuario_id: userId }),
+    },
+  );
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`No se pudo actualizar el estado de declaración: ${detail || response.statusText}`);
+  }
+  const saved = await response.json() as SeguimientoCliente[];
+  if (!saved[0]) throw new Error("Supabase no devolvió el seguimiento actualizado.");
+  return saved[0];
 }
 
 async function cargarComprobantesFacturador(token: string, contribuyenteId: string): Promise<ComprobanteFacturador[]> {
@@ -694,7 +858,7 @@ export default function Home() {
   }
 
   if (session) {
-    return <Dashboard session={session} contribuyentes={contribuyentes} facturas={facturas} borradores={borradores} clientes={clientes} seguimientos={seguimientos} onRefreshData={refreshData} onLogout={cerrarSesion} onClientSaved={(cliente) => setClientes((current) => [...current.filter((item) => item.id !== cliente.id), cliente])} />;
+    return <Dashboard session={session} contribuyentes={contribuyentes} facturas={facturas} borradores={borradores} clientes={clientes} seguimientos={seguimientos} onRefreshData={refreshData} onLogout={cerrarSesion} onClientSaved={(cliente) => setClientes((current) => [...current.filter((item) => item.id !== cliente.id), cliente])} onSeguimientoSaved={(seguimiento) => setSeguimientos((current) => [...current.filter((item) => !(item.cliente_id === seguimiento.cliente_id && item.tipo_declaracion === seguimiento.tipo_declaracion && item.periodo_inicio === seguimiento.periodo_inicio && item.periodo_fin === seguimiento.periodo_fin)), seguimiento])} />;
   }
 
   return (
@@ -747,10 +911,10 @@ export default function Home() {
   );
 }
 
-function Dashboard({ session, contribuyentes, facturas, borradores, clientes, seguimientos, onRefreshData, onLogout, onClientSaved }: { session: Session; contribuyentes: Contribuyente[]; facturas: Factura[]; borradores: Borrador[]; clientes: Cliente[]; seguimientos: SeguimientoCliente[]; onRefreshData: (token: string) => Promise<void>; onLogout: () => void; onClientSaved: (cliente: Cliente) => void }) {
+function Dashboard({ session, contribuyentes, facturas, borradores, clientes, seguimientos, onRefreshData, onLogout, onClientSaved, onSeguimientoSaved }: { session: Session; contribuyentes: Contribuyente[]; facturas: Factura[]; borradores: Borrador[]; clientes: Cliente[]; seguimientos: SeguimientoCliente[]; onRefreshData: (token: string) => Promise<void>; onLogout: () => void; onClientSaved: (cliente: Cliente) => void; onSeguimientoSaved: (seguimiento: SeguimientoCliente) => void }) {
   const [activeView, setActiveView] = useState<"procesador" | "clientes" | "plantillas" | "soporte">("procesador");
   const [documentMode, setDocumentMode] = useState<"purchases" | "issued">("purchases");
-  const [messageTemplate, setMessageTemplate] = useState("Estimado(a) {nombre}, le saludamos de Sysconsa. Le recordamos que su declaración del SRI vence el {fecha_limite}. Por favor envíenos sus comprobantes a tiempo.");
+  const [messageTemplate, setMessageTemplate] = useState("Estimado(a) {nombre}, le saludamos de Sysconsa. Le recordamos que su declaración del SRI vence el {dia_limite}. Por favor envíenos sus comprobantes a tiempo.");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
   const [sidebarMobileOpen, setSidebarMobileOpen] = useState(false);
   const [showStatsPanel, setShowStatsPanel] = useState(false);
@@ -769,23 +933,27 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
   // Filtros de visualización (después de cargar)
   const [viewMode, setViewMode] = useState<"month" | "semester" | "year">("month");
   const [selectedMonths, setSelectedMonths] = useState<string[]>([]);
+  const [selectedSemesters, setSelectedSemesters] = useState<string[]>(["S1"]);
 
   // Estados existentes...
   const [dataRefreshError, setDataRefreshError] = useState("");
   const [dataUpdatedAt, setDataUpdatedAt] = useState<Date | null>(null);
   const [refreshingData, setRefreshingData] = useState(false);
   const [selectedAccessKeys, setSelectedAccessKeys] = useState<string[]>([]);
+  const previousPurchaseSelection = useRef({ contributorId: "", keys: [] as string[] });
   const [invoiceSearch, setInvoiceSearch] = useState("");
   const [selectedContributorId, setSelectedContributorId] = useState("");
   const [clientRuc, setClientRuc] = useState("");
   const [clientName, setClientName] = useState("");
   const [clientEmail, setClientEmail] = useState("");
-  const [clientPhone, setClientPhone] = useState("");
-  const [deadlineDay, setDeadlineDay] = useState("");
+  const [clientPhone, setClientPhone] = useState("+593 ");
+  const [declarationType, setDeclarationType] = useState<Cliente["tipo_declaracion"]>("mensual");
   const [clientNotes, setClientNotes] = useState("");
   const [showClientForm, setShowClientForm] = useState(false);
   const [clientError, setClientError] = useState("");
   const [savingClient, setSavingClient] = useState(false);
+  const [clientStatusError, setClientStatusError] = useState("");
+  const [savingDeclarationClientId, setSavingDeclarationClientId] = useState<string | null>(null);
   const [showContributorDetails, setShowContributorDetails] = useState(false);
 
   const activeContributorId = sriContributorId || contribuyentes[0]?.id || "";
@@ -902,7 +1070,23 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
         throw new Error("La API devolvió un total de ventas inválido.");
       }
 
-      setSriResult({ ...data, sales_total: salesTotal, monthly_totals: monthlyTotals });
+      setSriResult((current) => {
+        const invoicesByAccessKey = new Map(
+          (current?.invoices ?? []).map((invoice) => [invoice.access_key, invoice]),
+        );
+        for (const invoice of data.invoices ?? []) {
+          invoicesByAccessKey.set(invoice.access_key, invoice);
+        }
+        return {
+          ...data,
+          sales_total: salesTotal,
+          monthly_totals: { ...current?.monthly_totals, ...monthlyTotals },
+          invoices: [...invoicesByAccessKey.values()],
+          pagination_complete: current?.invoices.length
+            ? current.pagination_complete
+            : data.pagination_complete,
+        };
+      });
       setSriResultFromDb(false);
       setSriPassword("");
     } catch (exception) {
@@ -935,6 +1119,14 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     setSelectedMonths((current) =>
       current.includes(month) ? current.filter((m) => m !== month) : [...current, month]
     );
+  }
+
+  function toggleSemesterSelection(semester: string) {
+    setSelectedSemesters((current) => (
+      current.includes(semester)
+        ? current.filter((item) => item !== semester)
+        : [...current, semester]
+    ));
   }
 
   function toggleAllMonths() {
@@ -988,7 +1180,10 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
         { key: "S1", label: `Primer Semestre ${currentYear}`, amount: semester1, sublabel: "Enero — Junio" },
         { key: "S2", label: `Segundo Semestre ${currentYear}`, amount: semester2, sublabel: "Julio — Diciembre" }
       ];
-      return { total: semester1 + semester2, displayData };
+      const total = displayData
+        .filter((item) => selectedSemesters.includes(item.key))
+        .reduce((sum, item) => sum + item.amount, 0);
+      return { total, displayData };
     } else {
       const total = Object.values(monthlyTotals).reduce((sum, value) => sum + Number(value), 0);
       const displayData = [
@@ -1002,8 +1197,13 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
   const comparisonMonths = new Set(
     viewMode === "month"
       ? selectedMonths
-      : Object.keys(sriResult?.monthly_totals ?? {})
-        .filter((month) => month.startsWith(`${fechaEcuador().year}-`)),
+      : viewMode === "semester"
+        ? Object.keys(sriResult?.monthly_totals ?? {}).filter((month) => {
+            const number = mesNumeroDesdeClave(month);
+            return number !== null && selectedSemesters.includes(number <= 6 ? "S1" : "S2");
+          })
+        : Object.keys(sriResult?.monthly_totals ?? {})
+          .filter((month) => month.startsWith(`${fechaEcuador().year}-`)),
   );
 
   async function refreshDashboardData() {
@@ -1040,6 +1240,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     event.preventDefault();
     setSavingClient(true);
     setClientError("");
+    const normalizedPhone = normalizarTelefonoEcuador(clientPhone).trim();
     const selectedContributor = contribuyentes.find(
       (item) => item.id === selectedContributorId && item.ruc === clientRuc.trim(),
     );
@@ -1049,19 +1250,18 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
         ruc: clientRuc.trim(),
         razon_social: clientName.trim(),
         correo: clientEmail.trim() || null,
-        telefono: clientPhone.trim() || null,
-        dia_limite_declaracion: deadlineDay ? Number(deadlineDay) : null,
+        telefono: normalizedPhone === "+593" ? null : normalizedPhone,
+        tipo_declaracion: declarationType,
         notas: clientNotes.trim() || null,
       });
-      if (!saved[0]) throw new Error("Supabase no devolvió el cliente guardado.");
-      onClientSaved(saved[0]);
+      onClientSaved(saved);
       setShowClientForm(false);
       setSelectedContributorId("");
       setClientRuc("");
       setClientName("");
       setClientEmail("");
-      setClientPhone("");
-      setDeadlineDay("");
+      setClientPhone("+593 ");
+      setDeclarationType("mensual");
       setClientNotes("");
     } catch (exception) {
       setClientError(exception instanceof Error ? exception.message : "No se pudo guardar el cliente.");
@@ -1076,18 +1276,54 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     setClientRuc(cliente.ruc ?? "");
     setClientName(cliente.razon_social);
     setClientEmail(cliente.correo ?? "");
-    setClientPhone(cliente.telefono ?? "");
-    setDeadlineDay(cliente.dia_limite_declaracion?.toString() ?? "");
+    setClientPhone(normalizarTelefonoEcuador(cliente.telefono ?? ""));
+    setDeclarationType(cliente.tipo_declaracion ?? "mensual");
     setClientNotes(cliente.notas ?? "");
     setClientError("");
     setShowClientForm(true);
   }
 
   function construirMensaje(cliente: Cliente) {
+    const dueDate = fechaMaximaDeclaracion(cliente.tipo_declaracion, cliente.ruc)?.fecha;
     return messageTemplate
       .replaceAll("{nombre}", cliente.razon_social)
       .replaceAll("{ruc}", cliente.ruc ?? "")
-      .replaceAll("{dia_limite}", cliente.dia_limite_declaracion?.toString() ?? "no configurado");
+      .replaceAll("{dia_limite}", dueDate ? formatearFecha(dueDate) : "no disponible");
+  }
+
+  async function marcarDeclaracion(cliente: Cliente) {
+    const due = fechaMaximaDeclaracion(cliente.tipo_declaracion, cliente.ruc);
+    if (!due) {
+      setClientStatusError(`No se puede calcular el vencimiento de ${cliente.razon_social}: verifica su RUC.`);
+      return;
+    }
+    const existing = seguimientos.find((item) => (
+      item.cliente_id === cliente.id
+      && item.tipo_declaracion === cliente.tipo_declaracion
+      && item.periodo_inicio === due.periodoInicio
+      && item.periodo_fin === due.periodoFin
+    ));
+    if (existing?.estado === "declarado") return;
+
+    setSavingDeclarationClientId(cliente.id);
+    setClientStatusError("");
+    try {
+      const today = fechaEcuador();
+      const seguimiento = await guardarSeguimientoCliente(session.access_token, session.user.id, {
+        cliente_id: cliente.id,
+        tipo_declaracion: cliente.tipo_declaracion,
+        periodo_inicio: due.periodoInicio,
+        periodo_fin: due.periodoFin,
+        estado: "declarado",
+        fecha_declaracion: fechaIsoDesdeUTC(today.year, today.month, today.day),
+        notas: existing?.notas ?? null,
+      });
+      onSeguimientoSaved(seguimiento);
+    } catch (exception) {
+      setClientStatusError(exception instanceof Error ? exception.message : "No se pudo actualizar la declaración.");
+    } finally {
+      setSavingDeclarationClientId(null);
+    }
   }
 
   function notificarCliente(cliente: Cliente, canal: "email" | "whatsapp") {
@@ -1133,6 +1369,31 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
       borrador.claveAcceso && borrador.xmlRecibido && !borrador.motivoFallo ? [borrador.claveAcceso] : []
     )),
   ];
+  const contributorSelectableAccessKeys = [
+    ...visibleFacturas.flatMap((factura) => (
+      factura.clave_acceso && factura.estado_extraccion === "XML_OBTENIDO" ? [factura.clave_acceso] : []
+    )),
+    ...visibleBorradores.flatMap((borrador) => (
+      borrador.claveAcceso && borrador.xmlRecibido && !borrador.motivoFallo ? [borrador.claveAcceso] : []
+    )),
+  ];
+  const purchaseKeySignature = contributorSelectableAccessKeys.join("|");
+  useEffect(() => {
+    const previous = previousPurchaseSelection.current;
+    const keys = purchaseKeySignature ? purchaseKeySignature.split("|") : [];
+    const contributorChanged = previous.contributorId !== activeContributorId;
+    if (!contributorChanged && previous.keys.join("|") === purchaseKeySignature) return;
+
+    previousPurchaseSelection.current = { contributorId: activeContributorId, keys };
+    const validKeys = new Set(keys);
+    const previouslyKnownKeys = new Set(previous.keys);
+    const newKeys = keys.filter((key) => !previouslyKnownKeys.has(key));
+    setSelectedAccessKeys((selected) => {
+      if (contributorChanged) return keys;
+      return [...selected.filter((key) => validKeys.has(key)), ...newKeys];
+    });
+  }, [activeContributorId, purchaseKeySignature]);
+
   const purchaseSummary = {
     base: 0,
     iva: 0,
@@ -1167,7 +1428,6 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     accessKey: string | null,
     xml: string | null,
     contribuyenteRuc: string | null,
-    fechaEmision: string | null,
     tipoComprobante: string | null,
     savedTaxes: Factura["facturas_impuestos"] = [],
     savedTotals: FacturaTotales | null = null,
@@ -1176,8 +1436,6 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     const preview = analizarXmlTemporal(xml, accessKey);
     registerBuyer(contribuyenteRuc, preview);
     if (!selectedAccessKeys.includes(accessKey)) return;
-    const monthKey = mesClaveDesdeFecha(fechaEmision);
-    if (sriResult && (!monthKey || !comparisonMonths.has(monthKey))) return;
     if (!xml && !savedTaxes.length && !savedTotals) return;
     summarizedAccessKeys.add(accessKey);
     const taxes = preview?.impuestos.length
@@ -1255,7 +1513,6 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
       factura.clave_acceso,
       factura.xml_original,
       factura.contribuyente_ruc,
-      factura.fecha_emision,
       factura.tipo_comprobante,
       factura.facturas_impuestos,
       obtenerTotalesFactura(factura),
@@ -1266,7 +1523,6 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
       borrador.claveAcceso,
       borrador.xmlString,
       borrador.contribuyenteRuc,
-      borrador.fecha,
       null,
     );
   }
@@ -1290,9 +1546,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     : selectedContributor?.ruc
       ? buyerForRuc(selectedContributor.ruc) ?? null
       : [...buyerByContributorRuc.values()][0] ?? null;
-  const purchaseRates = [0, 5, 8, 15].filter((rate) => (
-    purchaseSummary.baseAtRate.has(rate) || purchaseSummary.ivaAtRate.has(rate)
-  ));
+  const purchaseRates = [0, 5, 8, 15];
   const allSelectableSelected = selectableAccessKeys.length > 0
     && selectableAccessKeys.every((key) => selectedAccessKeys.includes(key));
   const currentInvoices = sriResult?.invoices.filter((invoice) => !invoice.download_error) ?? [];
@@ -1315,13 +1569,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     (total, invoice) => total + (invoice.analysis?.valor_iva ?? 0),
     0,
   );
-  const taxBands = periodInvoices.flatMap((invoice) => invoice.analysis?.impuestos ?? []);
-  const baseAtRate = (rate: number) => taxBands
-    .filter((tax) => Number(tax.tarifa) === rate)
-    .reduce((total, tax) => total + (tax.base_imponible ?? 0), 0);
-  const vatAtRate = (rate: number) => taxBands
-    .filter((tax) => Number(tax.tarifa) === rate)
-    .reduce((total, tax) => total + (tax.valor ?? 0), 0);
+  const salesVatNote = "El Facturador no entregó un desglose completo del IVA de ventas; no se estima un valor a pagar con datos incompletos.";
 
   const comparativo = construirComparativo(
     viewMode,
@@ -1331,6 +1579,9 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     purchaseSummary.notaDebitoIva / 100,
     purchaseSummary.retencionIva / 100,
     purchaseSummary.retencionRenta / 100,
+    filteredData.total,
+    purchaseSummary.base / 100,
+    salesVatNote,
   );
   const comparativoToneClass: Record<FilaComparativo["tono"], string> = {
     rose: "text-rose-700",
@@ -1462,9 +1713,6 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
               </section>
 
 
-
-
-
               <div className="grid shrink-0 grid-cols-1 gap-3 md:grid-cols-12">
                 <section className="flex flex-col justify-between overflow-hidden rounded-xl border border-blue-200 bg-white p-3 shadow-sm md:col-span-6">
                   <h2 className="mb-2 border-b border-slate-100 pb-2 text-[11px] font-black uppercase tracking-wider text-slate-900">▦ Desglose unificado de bases imponibles</h2>
@@ -1498,8 +1746,8 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                 <span className="ml-auto inline-flex items-center gap-1.5 px-2 text-[10px] text-slate-500"><span className="text-emerald-600">◈</span>Emisión / Recepción Facturación Electrónica SRI</span>
               </div>
 
-              {documentMode === "purchases" ? (
-                <section className="flex min-h-[500px] flex-1 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+              {documentMode === "purchases" && (
+              <section className="flex min-h-[500px] flex-1 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
                   <div className="flex items-center justify-between bg-slate-900 px-4 py-3 text-white">
                     <div><h2 className="text-xs font-bold uppercase tracking-wider">Comprobantes Cargados (Compras & Notas)</h2><p className="mt-1 text-[10px] text-slate-400">{dataRefreshError || (dataUpdatedAt ? `Actualizado ${dataUpdatedAt.toLocaleTimeString("es-EC")}` : "Usa Actualizar para consultar los datos más recientes.")}</p></div>
                     <div className="flex items-center gap-3"><span className="font-mono text-xs text-slate-400">{visibleFacturas.length + visibleBorradores.length} documentos</span><button type="button" onClick={() => void refreshDashboardData()} disabled={refreshingData} className="rounded-lg border border-slate-700 px-3 py-1.5 text-[10px] font-bold text-white hover:bg-slate-800 disabled:opacity-50">{refreshingData ? "Actualizando…" : "Actualizar"}</button></div>
@@ -1515,8 +1763,8 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                     </label>
                   </div>
                   <div className="flex-1 overflow-auto">
-                    <table className="w-full min-w-[1250px] text-left text-xs border-collapse">
-                      <thead className="sticky top-0 bg-slate-100 text-[11px] font-bold uppercase text-slate-600"><tr><th className="p-3 text-center w-10">SEL</th><th className="p-3">FECHA</th><th className="p-3">NÚMERO</th><th className="p-3">TIPO</th><th className="p-3">EMISOR / PRODUCTOS Y TARIFAS</th><th className="p-3 text-right">TOTAL BASE</th><th className="p-3 text-right">IVA TOTAL</th><th className="p-3 text-right">RETENCIÓN</th><th className="p-3 text-right">TOTAL NETO</th></tr></thead>
+                    <table className="w-full min-w-[960px] border-collapse text-left text-[11px]">
+                      <thead className="sticky top-0 bg-slate-100 text-[10px] font-bold uppercase text-slate-600"><tr><th className="w-9 px-2 py-2 text-center">SEL</th><th className="w-20 px-2 py-2">FECHA</th><th className="w-24 px-2 py-2">NÚMERO</th><th className="w-28 px-2 py-2">TIPO</th><th className="px-2 py-2">EMISOR / PRODUCTOS Y TARIFAS</th><th className="w-20 px-2 py-2 text-right">TOTAL BASE</th><th className="w-16 px-2 py-2 text-right">IVA TOTAL</th><th className="w-20 px-2 py-2 text-right">RETENCIÓN</th><th className="w-20 px-2 py-2 text-right">TOTAL NETO</th></tr></thead>
                       <tbody className="divide-y divide-slate-200">
                         {tableFacturas.map((factura) => {
                           const accessKey = factura.clave_acceso;
@@ -1543,11 +1791,11 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                           const totalNeto = preview?.totalNeto ?? totals?.importe_total ?? null;
                           const products = factura.facturas_detalle ?? [];
                           return <tr key={`saved-${factura.id}`} className="transition hover:bg-slate-50">
-                            <td className="p-3 text-center"><input aria-label={`Seleccionar factura ${accessKey ?? factura.id}`} type="checkbox" disabled={!accessKey} checked={Boolean(accessKey && selectedAccessKeys.includes(accessKey))} onChange={(event) => accessKey && toggleInvoiceSelection(accessKey, event.target.checked)} /></td>
-                            <td className="p-3 font-mono text-slate-600">{factura.fecha_emision ? formatearFecha(factura.fecha_emision) : formatearFecha(factura.guardado_en)}</td>
-                            <td className="p-3 font-mono text-slate-700">{accessKey?.slice(24, 39) ?? "—"}</td>
-                            <td className="p-3"><span className="rounded bg-blue-100 px-2 py-1 text-[9px] font-bold text-blue-800">{etiquetaTipoComprobante(preview?.tipoComprobante ?? factura.tipo_comprobante, accessKey)}</span></td>
-                            <td className="p-3">
+                            <td className="px-2 py-2 text-center"><input aria-label={`Seleccionar factura ${accessKey ?? factura.id}`} type="checkbox" disabled={!accessKey} checked={Boolean(accessKey && selectedAccessKeys.includes(accessKey))} onChange={(event) => accessKey && toggleInvoiceSelection(accessKey, event.target.checked)} /></td>
+                            <td className="whitespace-nowrap px-2 py-2 font-mono text-slate-600">{factura.fecha_emision ? formatearFecha(factura.fecha_emision) : formatearFecha(factura.guardado_en)}</td>
+                            <td className="whitespace-nowrap px-2 py-2 font-mono text-slate-700">{accessKey?.slice(24, 39) ?? "—"}</td>
+                            <td className="px-2 py-2"><span className={`whitespace-nowrap rounded px-1.5 py-1 text-[9px] font-bold uppercase ${claseTipoComprobante(preview?.tipoComprobante ?? factura.tipo_comprobante, accessKey)}`}>{etiquetaTipoComprobante(preview?.tipoComprobante ?? factura.tipo_comprobante, accessKey)}</span></td>
+                            <td className="px-2 py-2">
                               <span className="font-bold text-slate-800">{factura.razon_social ?? factura.nombre_guardado ?? "—"}</span>
                               <span className="block text-[10px] text-slate-500">{factura.ruc_emisor ?? factura.contribuyente_ruc ?? ""}</span>
                               {products.length > 0 && <ul className="mt-1 space-y-0.5 text-[9px] italic text-slate-500">{products.slice(0, 4).map((product, index) => <li key={`${factura.id}-summary-${index}`}>↳ {product.descripcion ?? "Concepto"} · {product.subtotal == null ? "" : formatearMonto(product.subtotal)}</li>)}</ul>}
@@ -1567,10 +1815,10 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                                 </div>
                               </details>}
                             </td>
-                            <td className="p-3 text-right font-mono">{preview?.base != null || taxes.length ? formatearMonto(base) : "—"}</td>
-                            <td className="p-3 text-right font-mono text-purple-700">{preview?.iva != null || taxes.length ? formatearMonto(iva) : "—"}</td>
-                            <td className="p-3 text-right font-mono text-amber-700">{retencion == null ? "—" : formatearMonto(retencion)}</td>
-                            <td className="p-3 text-right font-mono font-bold">{totalNeto == null ? "—" : formatearMonto(totalNeto)}</td>
+                            <td className="whitespace-nowrap px-2 py-2 text-right font-mono">{preview?.base != null || taxes.length ? formatearMonto(base) : "—"}</td>
+                            <td className="whitespace-nowrap px-2 py-2 text-right font-mono text-purple-700">{preview?.iva != null || taxes.length ? formatearMonto(iva) : "—"}</td>
+                            <td className="whitespace-nowrap px-2 py-2 text-right font-mono text-amber-700">{retencion == null ? "—" : formatearMonto(retencion)}</td>
+                            <td className="whitespace-nowrap px-2 py-2 text-right font-mono font-bold">{totalNeto == null ? "—" : formatearMonto(totalNeto)}</td>
                           </tr>;
                         })}
                         {tableBorradores.map((borrador) => {
@@ -1578,33 +1826,35 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                           const canAnalyze = Boolean(accessKey && borrador.xmlRecibido && !borrador.motivoFallo);
                           const preview = analizarXmlTemporal(borrador.xmlString, accessKey);
                           return <tr key={`temporary-${borrador.id}`} className="transition hover:bg-slate-50">
-                            <td className="p-3 text-center">
+                            <td className="px-2 py-2 text-center">
                               {canAnalyze ? (
                                 <input aria-label={`Seleccionar documento ${accessKey ?? borrador.id}`} type="checkbox" disabled={!canAnalyze} checked={Boolean(accessKey && selectedAccessKeys.includes(accessKey))} onChange={(event) => accessKey && toggleInvoiceSelection(accessKey, event.target.checked)} />
                               ) : (
                                 <span className="rounded bg-slate-200 px-2 py-1 text-[9px] font-bold text-slate-600">—</span>
                               )}
                             </td>
-                            <td className="p-3 font-mono text-slate-600">{borrador.fecha ?? "—"}</td>
-                            <td className="p-3 font-mono text-slate-700">{accessKey?.slice(24, 39) ?? "—"}</td>
-                            <td className="p-3"><span className="rounded bg-blue-100 px-2 py-1 text-[9px] font-bold text-blue-800">{etiquetaTipoComprobante(preview?.tipoComprobante ?? null, accessKey)}</span></td>
-                            <td className="p-3"><span className="font-bold text-slate-800">{borrador.razonSocial ?? "Emisor no identificado"}</span><span className="block text-[10px] text-slate-500">{borrador.ruc ?? "RUC no disponible"}</span>
+                            <td className="whitespace-nowrap px-2 py-2 font-mono text-slate-600">{borrador.fecha ?? "—"}</td>
+                            <td className="whitespace-nowrap px-2 py-2 font-mono text-slate-700">{accessKey?.slice(24, 39) ?? "—"}</td>
+                            <td className="px-2 py-2"><span className={`whitespace-nowrap rounded px-1.5 py-1 text-[9px] font-bold uppercase ${claseTipoComprobante(preview?.tipoComprobante ?? null, accessKey)}`}>{etiquetaTipoComprobante(preview?.tipoComprobante ?? null, accessKey)}</span></td>
+                            <td className="px-2 py-2"><span className="font-bold text-slate-800">{borrador.razonSocial ?? "Emisor no identificado"}</span><span className="block text-[10px] text-slate-500">{borrador.ruc ?? "RUC no disponible"}</span>
                               {preview?.productos.length ? <ul className="mt-1 space-y-0.5 text-[9px] italic text-slate-500">{preview.productos.slice(0, 4).map((product, index) => <li key={`${borrador.id}-product-${index}`}>↳ {product.descripcion}{product.tarifa === null ? "" : ` (IVA ${product.tarifa}%)`} · Base {product.base == null ? "—" : formatearMonto(product.base)} · IVA {product.iva == null ? "—" : formatearMonto(product.iva)}</li>)}</ul> : <span className="mt-1 block text-[9px] text-slate-500">{borrador.motivoFallo ?? (preview ? "Sin detalle de productos" : canAnalyze ? "No se pudo precargar el XML; el análisis validará su contenido" : "XML no disponible")}</span>}
                               {preview?.impuestos.map((tax, index) => <span key={`${borrador.id}-tax-${tax.codigo ?? "?"}-${tax.tarifa}-${index}`} className="mr-1 mt-1 inline-block rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-bold text-slate-600">{tax.codigo && tax.codigo !== "2" ? `Impuesto ${tax.codigo}` : "IVA"} {tax.tarifa}% · Base {formatearMonto(tax.base)} · Valor {formatearMonto(tax.valor)}</span>)}
                               {preview?.retenciones.map((tax, index) => <span key={`${borrador.id}-retencion-${tax.codigoRetencion ?? "sin-codigo"}-${index}`} className="mr-1 mt-1 inline-block rounded bg-amber-50 px-1.5 py-0.5 text-[9px] font-bold text-amber-800">Retención {tax.codigo === "1" ? "Renta" : tax.codigo === "2" ? "IVA" : tax.codigoRetencion ?? ""} · Base {tax.base == null ? "—" : formatearMonto(tax.base)} · {tax.porcentaje == null ? "" : `${tax.porcentaje}% · `}Valor {formatearMonto(tax.valor)}</span>)}
                             </td>
-                            <td className="p-3 text-right font-mono">{preview?.base == null ? "—" : formatearMonto(preview.base)}</td>
-                            <td className="p-3 text-right font-mono text-purple-700">{preview?.iva == null ? "—" : formatearMonto(preview.iva)}</td>
-                            <td className="p-3 text-right font-mono text-amber-700">{preview?.retencion == null ? "—" : formatearMonto(preview.retencion)}</td>
-                            <td className="p-3 text-right font-mono font-bold">{preview?.totalNeto == null ? "—" : formatearMonto(preview.totalNeto)}</td>
+                            <td className="whitespace-nowrap px-2 py-2 text-right font-mono">{preview?.base == null ? "—" : formatearMonto(preview.base)}</td>
+                            <td className="whitespace-nowrap px-2 py-2 text-right font-mono text-purple-700">{preview?.iva == null ? "—" : formatearMonto(preview.iva)}</td>
+                            <td className="whitespace-nowrap px-2 py-2 text-right font-mono text-amber-700">{preview?.retencion == null ? "—" : formatearMonto(preview.retencion)}</td>
+                            <td className="whitespace-nowrap px-2 py-2 text-right font-mono font-bold">{preview?.totalNeto == null ? "—" : formatearMonto(preview.totalNeto)}</td>
                           </tr>;
                         })}
                       </tbody>
                     </table>
                     {tableFacturas.length + tableBorradores.length === 0 && <p className="p-8 text-center text-xs text-slate-500">{normalizedInvoiceSearch ? "No se encontraron comprobantes con ese número." : "Todavía no hay documentos extraídos. Descarga comprobantes desde la extensión para revisarlos aquí."}</p>}
                   </div>
-                </section>
-              ) : (
+              </section>
+              )}
+
+              {documentMode === "issued" && (
                 <section className="flex flex-col gap-4 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
                   {!sriResult ? (
                     <div className="flex min-h-[360px] flex-1 items-center justify-center rounded-xl border border-slate-200 bg-white p-5">
@@ -1782,9 +2032,18 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                           )}
 
                           {viewMode === "semester" && filteredData.displayData.map((item) => (
-                            <div key={item.key} className="flex items-center justify-between rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+                            <div key={item.key} className={`flex items-center justify-between rounded-xl border-2 p-4 transition ${
+                              selectedSemesters.includes(item.key)
+                                ? "border-blue-300 bg-blue-50/50"
+                                : "border-slate-200 bg-white hover:border-slate-300"
+                            }`}>
                               <div className="flex items-center gap-3">
-                                <input type="checkbox" checked readOnly className="size-4 rounded border-slate-300 text-blue-600" />
+                                <input
+                                  type="checkbox"
+                                  checked={selectedSemesters.includes(item.key)}
+                                  onChange={() => toggleSemesterSelection(item.key)}
+                                  className="size-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                                />
                                 <div>
                                   <p className="text-sm font-bold text-slate-800">{item.label}</p>
                                   <p className="text-xs text-slate-500">{item.sublabel}</p>
@@ -1853,8 +2112,10 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                 <h3 className="border-b border-slate-100 pb-2 text-xs font-bold uppercase text-slate-400">Detalle Consolidado Seleccionado</h3>
                 <dl className="mt-2 space-y-1.5 text-xs">
                   {purchaseRates.map((rate) => <Fragment key={rate}>
-                    <div className="flex justify-between"><dt className="text-slate-600">Subtotal {rate}%:</dt><dd className="font-bold">{documentMode === "purchases" ? formatearCentavos(purchaseSummary.baseAtRate.get(rate) ?? 0) : sriResult ? formatearMonto(baseAtRate(rate)) : "$0.00"}</dd></div>
-                    <div className="flex justify-between"><dt className="text-slate-600">IVA {rate}%:</dt><dd className="font-bold text-purple-700">{documentMode === "purchases" ? formatearCentavos(purchaseSummary.ivaAtRate.get(rate) ?? 0) : sriResult ? formatearMonto(vatAtRate(rate)) : "$0.00"}</dd></div>
+                    <div className="flex justify-between"><dt className="text-slate-600">Subtotal {rate}%:</dt><dd className="font-bold">{formatearCentavos(purchaseSummary.baseAtRate.get(rate) ?? 0)}</dd></div>
+                    {purchaseSummary.ivaAtRate.has(rate) && (
+                      <div className="flex justify-between"><dt className="text-slate-600">IVA {rate}%:</dt><dd className="font-bold text-purple-700">{formatearCentavos(purchaseSummary.ivaAtRate.get(rate) ?? 0)}</dd></div>
+                    )}
                   </Fragment>)}
                 </dl>
                 <div className="mt-3 flex items-center justify-between rounded-lg border border-slate-200 bg-slate-100 p-3 text-sm font-black">
@@ -1867,11 +2128,67 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
         )}
 
         {activeView === "clientes" && <section className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
-          <div className="mb-5 flex flex-wrap items-center justify-between gap-3"><div><h1 className="text-xl font-black text-slate-800">Gestión de Clientes & Contabilidad</h1><p className="mt-1 text-xs text-slate-500">Listado ordenado por fecha límite de declaración SRI</p></div><button onClick={() => { setSelectedContributorId(""); setClientRuc(""); setClientName(""); setClientEmail(""); setClientPhone(""); setDeadlineDay(""); setClientNotes(""); setShowClientForm(true); }} className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700">＋ Agregar cliente</button></div>
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3"><div><h1 className="text-xl font-black text-slate-800">Gestión de Clientes & Contabilidad</h1><p className="mt-1 text-xs text-slate-500">Vencimientos según el noveno dígito del RUC/cédula y el tipo de declaración. Verifica excepciones y feriados con el SRI.</p></div><button onClick={() => { setSelectedContributorId(""); setClientRuc(""); setClientName(""); setClientEmail(""); setClientPhone("+593 "); setDeclarationType("mensual"); setClientNotes(""); setClientError(""); setClientStatusError(""); setShowClientForm(true); }} className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700">＋ Agregar cliente</button></div>
+          {clientStatusError && <p role="alert" className="mb-3 rounded-lg bg-red-50 p-3 text-xs text-red-700">{clientStatusError}</p>}
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm">
             <table className="w-full min-w-[900px] text-left text-xs">
-              <thead className="bg-slate-900 text-xs uppercase tracking-wider text-white"><tr><th className="p-3">Cliente / Razón Social</th><th className="p-3">RUC</th><th className="p-3">Contacto</th><th className="p-3 text-center">Día Límite</th><th className="p-3">Alerta Vencimiento</th><th className="p-3 text-center">Estado Declaración</th><th className="p-3 text-center">Acciones</th></tr></thead>
-              <tbody className="divide-y divide-slate-200">{clientes.map((cliente) => <tr key={cliente.id} className="hover:bg-slate-50"><td className="p-3"><p className="font-bold text-slate-800">{cliente.razon_social}</p><p className="mt-1 text-xs text-slate-500">{cliente.notas ?? "—"}</p></td><td className="p-3 font-mono">{cliente.ruc ?? "—"}</td><td className="p-3"><p>{cliente.correo ?? "Sin correo"}</p><p className="mt-1 text-slate-500">{cliente.telefono ?? "Sin teléfono"}</p></td><td className="p-3 text-center">{cliente.dia_limite_declaracion ? `Día ${cliente.dia_limite_declaracion}` : "Sin configurar"}</td><td className="p-3">{cliente.dia_limite_declaracion ? "Fecha habitual registrada" : "Configura el día límite del cliente"}</td><td className="p-3 text-center"><span className={`rounded px-2 py-1 text-xs font-bold ${cliente.activo ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-600"}`}>{cliente.activo ? "ACTIVO" : "INACTIVO"}</span></td><td className="p-3"><div className="flex justify-center gap-2"><button onClick={() => editarCliente(cliente)} className="rounded bg-blue-50 px-2 py-1 font-bold text-blue-700 hover:bg-blue-100">Editar</button><button onClick={() => notificarCliente(cliente, "email")} disabled={!cliente.correo} title={cliente.correo ? "Preparar correo de recordatorio" : "Registra un correo para habilitar esta acción"} className="rounded bg-slate-100 px-2 py-1 font-bold text-slate-600 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-40">Email</button><button onClick={() => notificarCliente(cliente, "whatsapp")} disabled={!cliente.telefono} title={cliente.telefono ? "Abrir WhatsApp con recordatorio" : "Registra un teléfono para habilitar esta acción"} className="rounded bg-emerald-50 px-2 py-1 font-bold text-emerald-700 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-40">WhatsApp</button></div></td></tr>)}</tbody>
+              <thead className="bg-slate-900 text-xs uppercase tracking-wider text-white"><tr><th className="p-3">Cliente / Razón Social</th><th className="p-3">RUC</th><th className="p-3">Contacto</th><th className="p-3 text-center">Tipo declaración</th><th className="p-3">Alerta vencimiento</th><th className="p-3 text-center">Estado declaración</th><th className="p-3 text-center">Acciones</th></tr></thead>
+              <tbody className="divide-y divide-slate-200">{clientes.map((cliente) => {
+                const contributor = contribuyentes.find((item) => item.id === cliente.contribuyente_id)
+                  ?? contribuyentes.find((item) => item.ruc === cliente.ruc);
+                const activities = actividadesEconomicas(contributor);
+                const due = fechaMaximaDeclaracion(cliente.tipo_declaracion, cliente.ruc);
+                const registration = due && seguimientos.find((item) => (
+                  item.cliente_id === cliente.id
+                  && item.tipo_declaracion === cliente.tipo_declaracion
+                  && item.periodo_inicio === due.periodoInicio
+                  && item.periodo_fin === due.periodoFin
+                ));
+                const declared = registration?.estado === "declarado";
+                const daysRemaining = due ? diasHastaFecha(due.fecha) : null;
+                const stateLabel = declared
+                  ? "Declarado"
+                  : daysRemaining !== null && daysRemaining <= 4
+                    ? daysRemaining < 0 ? "Vencido" : "Urgente"
+                    : "Pendiente";
+                const stateTone = declared
+                  ? "bg-emerald-100 text-emerald-800"
+                  : daysRemaining !== null && daysRemaining <= 4
+                    ? "bg-rose-100 text-rose-800"
+                    : daysRemaining !== null && daysRemaining <= 7
+                      ? "bg-amber-100 text-amber-800"
+                      : "bg-slate-100 text-slate-700";
+                return <tr key={cliente.id} className="hover:bg-slate-50">
+                  <td className="p-3">
+                    <p className="font-bold text-slate-800">{cliente.razon_social}</p>
+                    <p className="mt-1 text-xs text-slate-500">{cliente.notas ?? "—"}</p>
+                    {activities.length > 0 && <details className="mt-1 text-[10px] text-slate-500">
+                      <summary className="cursor-pointer">Actividades económicas ({activities.length})</summary>
+                      <ul className="mt-1 list-inside list-disc">{activities.map((activity) => <li key={activity}>{activity}</li>)}</ul>
+                    </details>}
+                  </td>
+                  <td className="p-3 font-mono">{cliente.ruc ?? "—"}</td>
+                  <td className="p-3"><p>{cliente.correo ?? "Sin correo"}</p><p className="mt-1 text-slate-500">{cliente.telefono ?? "Sin teléfono"}</p></td>
+                  <td className="p-3 text-center capitalize">{cliente.tipo_declaracion}</td>
+                  <td className="p-3">
+                    {due
+                      ? <><p className="font-semibold">{formatearFecha(due.fecha)}</p><p className="mt-1 text-[10px] text-slate-500">{daysRemaining !== null && daysRemaining < 0 ? `Vencida hace ${Math.abs(daysRemaining)} días` : daysRemaining === 0 ? "Vence hoy" : `Faltan ${daysRemaining} días`}</p></>
+                      : <span className="text-rose-700">RUC/cédula inválido</span>}
+                  </td>
+                  <td className="p-3 text-center">
+                    <button
+                      type="button"
+                      onClick={() => void marcarDeclaracion(cliente)}
+                      disabled={declared || !due || savingDeclarationClientId === cliente.id}
+                      title={declared ? "La declaración del periodo está marcada como declarada" : "Marcar esta declaración como declarada"}
+                      className={`rounded px-2 py-1 text-xs font-bold disabled:cursor-default ${stateTone} disabled:opacity-100`}
+                    >
+                      {savingDeclarationClientId === cliente.id ? "Guardando…" : stateLabel}
+                    </button>
+                  </td>
+                  <td className="p-3"><div className="flex justify-center gap-2"><button onClick={() => editarCliente(cliente)} className="rounded bg-blue-50 px-2 py-1 font-bold text-blue-700 hover:bg-blue-100">Editar</button><button onClick={() => notificarCliente(cliente, "email")} disabled={!cliente.correo} title={cliente.correo ? "Preparar correo de recordatorio" : "Registra un correo para habilitar esta acción"} className="rounded bg-slate-100 px-2 py-1 font-bold text-slate-600 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-40">Email</button><button onClick={() => notificarCliente(cliente, "whatsapp")} disabled={!cliente.telefono} title={cliente.telefono ? "Abrir WhatsApp con recordatorio" : "Registra un teléfono para habilitar esta acción"} className="rounded bg-emerald-50 px-2 py-1 font-bold text-emerald-700 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-40">WhatsApp</button></div></td>
+                </tr>;
+              })}</tbody>
             </table>
             {clientes.length === 0 && <p className="p-8 text-center text-xs text-slate-500">No hay clientes guardados. Puedes agregar uno manualmente o vincular un contribuyente oficial.</p>}
           </div>
@@ -1881,7 +2198,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
           <h1 className="text-xl font-black text-slate-800">Plantilla de Notificación WhatsApp</h1>
           <div className="mt-5 max-w-2xl space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
             <textarea aria-label="Plantilla de notificación" value={messageTemplate} onChange={(event) => setMessageTemplate(event.target.value)} maxLength={1000} rows={5} className="w-full rounded-lg border border-slate-300 p-3 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500" />
-            <p className="text-xs text-slate-500">Campos disponibles: {"{nombre}"}, {"{ruc}"}, {"{dia_limite}"}.</p>
+            <p className="text-xs text-slate-500">Campos disponibles: {"{nombre}"}, {"{ruc}"}, {"{dia_limite}"} (fecha máxima estimada según tipo de declaración y noveno dígito).</p>
             <label className="block text-xs font-semibold">Cliente
               <select value={sriClientId} onChange={(event) => setSriClientId(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2"><option value="">Selecciona cliente</option>{clientes.map((cliente) => <option key={cliente.id} value={cliente.id}>{cliente.razon_social}</option>)}</select>
             </label>
@@ -1911,9 +2228,15 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
               <label className="block text-xs font-bold text-slate-600">RUC / identificación<input value={clientRuc} onChange={(event) => setClientRuc(event.target.value)} required pattern="[0-9]{10,13}" title="Ingresa una identificación de 10 a 13 dígitos" className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-normal" /></label>
               <label className="block text-xs font-bold text-slate-600">Nombre / razón social<input value={clientName} onChange={(event) => setClientName(event.target.value)} required maxLength={200} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-normal" /></label>
               <label className="block text-xs font-bold text-slate-600">Correo electrónico<input value={clientEmail} onChange={(event) => setClientEmail(event.target.value)} type="email" maxLength={254} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-normal" /></label>
-              <label className="block text-xs font-bold text-slate-600">Teléfono (WhatsApp)<input value={clientPhone} onChange={(event) => setClientPhone(event.target.value)} type="tel" maxLength={30} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-normal" /><p className="mt-1 text-xs text-slate-500">Incluye código de país, sin espacios ni símbolos.</p></label>
+              <label className="block text-xs font-bold text-slate-600">Teléfono (WhatsApp)<input value={clientPhone} onChange={(event) => setClientPhone(normalizarTelefonoEcuador(event.target.value))} type="tel" maxLength={20} placeholder="+593 99 123 4567" className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-normal" /><p className="mt-1 text-xs text-slate-500">El código de Ecuador +593 se agrega automáticamente.</p></label>
             </div>
-            <label className="block text-xs font-bold text-slate-600">Día límite habitual de declaración<input value={deadlineDay} onChange={(event) => setDeadlineDay(event.target.value)} type="number" min="1" max="31" className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-normal" /></label>
+            <label className="block text-xs font-bold text-slate-600">Tipo de Declaración
+              <select value={declarationType} onChange={(event) => setDeclarationType(event.target.value as Cliente["tipo_declaracion"])} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-normal">
+                <option value="mensual">Mensual</option>
+                <option value="semestral">Semestral</option>
+                <option value="anual">Anual</option>
+              </select>
+            </label>
             <label className="block text-xs font-bold text-slate-600">Notas de seguimiento<textarea value={clientNotes} onChange={(event) => setClientNotes(event.target.value)} maxLength={2000} rows={3} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-normal" /></label>
             {clientError && <p role="alert" className="rounded-lg bg-red-50 p-3 text-xs text-red-700">{clientError}</p>}
             <div className="flex justify-end gap-2 border-t border-slate-100 pt-3"><button type="button" onClick={() => { setShowClientForm(false); setClientError(""); }} className="rounded-lg bg-slate-100 px-4 py-2 text-xs font-bold text-slate-600">Cancelar</button><button disabled={savingClient} className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-bold text-white disabled:opacity-50">{savingClient ? "Guardando..." : "Guardar"}</button></div>
@@ -1926,7 +2249,11 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
 
 function formatearFecha(value: string | null) {
   if (!value) return "—";
-  return new Intl.DateTimeFormat("es-EC", { dateStyle: "medium" }).format(new Date(value));
+  const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(value);
+  return new Intl.DateTimeFormat("es-EC", {
+    dateStyle: "medium",
+    ...(dateOnly ? { timeZone: "UTC" } : {}),
+  }).format(new Date(value));
 }
 
 function formatearMonto(value: number | string) {
@@ -1950,60 +2277,96 @@ function construirComparativo(
   notaDebitoIva: number,
   retencionIva: number,
   retencionRenta: number,
+  ventasTotal: number,
+  comprasTotal: number,
+  notaDesgloseVentas: string,
 ): ResultadoComparativo {
-  if (modo === "year") {
-    return {
-      filas: [{ etiqueta: "Retenciones de renta acumuladas", monto: retencionRenta, tono: "slate" }],
-      nota: "Se muestra únicamente el acumulado de retenciones de renta; no se estima impuesto a la renta.",
-    };
-  }
-
   const filas: FilaComparativo[] = [
-    { etiqueta: "IVA de ventas", monto: ivaVentas, tono: "slate" },
-    { etiqueta: "IVA de compras seleccionadas", monto: ivaCompras, tono: "slate" },
+    { etiqueta: "Compras (base imponible)", monto: comprasTotal, tono: "slate" },
   ];
   if (notaCreditoIva > 0) {
     filas.push({
-      etiqueta: "Ajuste nota de crédito (resta compras)",
+      etiqueta: "IVA de nota de crédito (resta)",
       monto: -notaCreditoIva,
       tono: "emerald",
     });
   }
   if (notaDebitoIva > 0) {
     filas.push({
-      etiqueta: "Ajuste nota de débito (suma compras)",
+      etiqueta: "IVA de nota de débito (suma)",
       monto: notaDebitoIva,
       tono: "rose",
     });
   }
-  const ivaComprasAjustado = ivaCompras - notaCreditoIva + notaDebitoIva;
-  filas.push({
-    etiqueta: "IVA de compras ajustado",
-    monto: ivaComprasAjustado,
-    tono: "slate",
-  });
-  filas.push({
-    etiqueta: "Retenciones de IVA",
-    monto: retencionIva,
-    tono: "slate",
-  });
 
-  if (ivaVentas === null) {
-    filas.push({ etiqueta: "Resultado neto estimado", monto: null, tono: "slate" });
+  if (modo === "year") {
+    if (retencionRenta > 0) {
+      filas.push({ etiqueta: "Valores retenidos (renta)", monto: retencionRenta, tono: "slate" });
+    }
+    if (retencionRenta > 0 && comprasTotal > ventasTotal) {
+      filas.push({
+        etiqueta: "Posible valor a recuperar",
+        monto: retencionRenta,
+        tono: "emerald",
+      });
+    } else if (retencionRenta > 0 && ventasTotal > comprasTotal) {
+      filas.push({
+        etiqueta: "Posible valor a pagar (sin estimar)",
+        monto: null,
+        tono: "rose",
+      });
+    }
     return {
       filas,
-      nota: "No se calcula un valor a pagar o crédito estimado porque el Facturador no entregó un desglose completo del IVA de ventas.",
+      nota: "La comparación anual solo indica una posible situación; el impuesto a la renta requiere el cálculo y validación del contador.",
     };
   }
 
+  const ivaComprasAjustado = ivaCompras - notaCreditoIva + notaDebitoIva;
+  if (retencionIva > 0) {
+    filas.push({
+      etiqueta: modo === "semester" || ivaVentas === null
+        ? "Retención IVA recuperable"
+        : "IVA retenido",
+      monto: retencionIva,
+      tono: "slate",
+    });
+  }
+
+  if (modo === "semester") {
+    return {
+      filas,
+      nota: retencionIva > 0
+        ? "Recuperable en los próximos 6 meses, a decisión del contador. Si tributa como RIMPE Emprendedor, validar el IVA causado con el contador."
+        : "No se estima un valor a pagar semestral solo por tener más ventas que compras. Si tributa como RIMPE Emprendedor, validar el IVA causado con el contador.",
+    };
+  }
+
+  if (retencionIva > 0 && ivaVentas === null) {
+    return { filas, nota: "Recuperable en los próximos 6 meses, a decisión del contador." };
+  }
+  if (ivaVentas === null) {
+    return { filas, nota: notaDesgloseVentas };
+  }
+
   const netVat = ivaVentas - ivaComprasAjustado - retencionIva;
-  filas.push(netVat > 0
-    ? { etiqueta: "Posible IVA a pagar", monto: netVat, tono: "rose" }
-    : netVat < 0
-      ? { etiqueta: "Crédito estimado", monto: Math.abs(netVat), tono: "emerald" }
-      : { etiqueta: "IVA neto estimado", monto: 0, tono: "slate" });
+  if (netVat > 0) {
+    filas.push({ etiqueta: "Posible valor a pagar", monto: netVat, tono: "rose" });
+  } else if (retencionIva > 0) {
+    const ivaAntesDeRetencion = Math.max(0, ivaVentas - ivaComprasAjustado);
+    const retencionRecuperable = Math.max(0, retencionIva - ivaAntesDeRetencion);
+    if (retencionRecuperable > 0) {
+      filas.push({
+        etiqueta: "Retención IVA recuperable",
+        monto: retencionRecuperable,
+        tono: "emerald",
+      });
+    }
+  }
   return {
     filas,
-    nota: "Estimación referencial basada en los comprobantes seleccionados; validar con el contador.",
+    nota: retencionIva > 0 && netVat <= 0
+      ? "Recuperable en los próximos 6 meses, a decisión del contador."
+      : "Estimación referencial; validar con el contador. No incluye multas ni intereses por declaración tardía.",
   };
 }
