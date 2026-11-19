@@ -161,7 +161,7 @@ class InvoiceResult(BaseModel):
 
 
 class ConsultationResponse(BaseModel):
-    consulta_id: UUID
+    consulta_id: UUID | None
     period_start: date
     period_end: date
     visible_invoice_count: int
@@ -170,6 +170,7 @@ class ConsultationResponse(BaseModel):
     monthly_totals: dict[str, Decimal]
     pagination_complete: bool
     pagination_note: str
+    persistence_error: str | None = None
 
 
 def ecuador_today() -> date:
@@ -394,42 +395,6 @@ def _response_rows(response: httpx.Response) -> list[dict]:
     return rows
 
 
-async def _require_owned_records(
-    client: httpx.AsyncClient,
-    request: ConsultationRequest,
-    access_token: str,
-) -> None:
-    if request.contribuyente_id is None:
-        raise HTTPException(status_code=422, detail="A contributor must be selected.")
-    contributor_response = await _supabase_call(
-        client,
-        "GET",
-        "contribuyentes",
-        access_token,
-        params={"id": f"eq.{request.contribuyente_id}", "select": "id"},
-    )
-    if not _response_rows(contributor_response):
-        raise HTTPException(status_code=403, detail="Selected contributor is not available.")
-    if request.cliente_id is None:
-        return
-    client_response = await _supabase_call(
-        client,
-        "GET",
-        "clientes",
-        access_token,
-        params={
-            "id": f"eq.{request.cliente_id}",
-            "contribuyente_id": f"eq.{request.contribuyente_id}",
-            "select": "id",
-        },
-    )
-    if not _response_rows(client_response):
-        raise HTTPException(
-            status_code=403,
-            detail="Selected client does not belong to the selected contributor.",
-        )
-
-
 def _consultation_modality(period: str) -> str:
     return {
         "month": "MENSUAL",
@@ -460,8 +425,6 @@ async def _create_consultation(
     start: date,
     end: date,
 ) -> UUID:
-    if request.contribuyente_id is None:
-        raise HTTPException(status_code=422, detail="A contributor must be selected.")
     consultation_response = await _supabase_call(
         client,
         "POST",
@@ -470,7 +433,9 @@ async def _create_consultation(
         body={
             "usuario_id": user_id,
             "cliente_id": str(request.cliente_id) if request.cliente_id else None,
-            "contribuyente_id": str(request.contribuyente_id),
+            "contribuyente_id": (
+                str(request.contribuyente_id) if request.contribuyente_id else None
+            ),
             "periodo_inicio": start.isoformat(),
             "periodo_fin": end.isoformat(),
             "modalidad": _consultation_modality(request.period),
@@ -495,6 +460,7 @@ async def _save_consultation(
     consultation_id: UUID,
     visible_invoice_count: int,
     sales_total: Decimal,
+    monthly_totals: dict[str, Decimal],
     pagination_complete: bool,
 ) -> None:
     await _supabase_call(
@@ -507,6 +473,9 @@ async def _save_consultation(
             "estado": "completada" if pagination_complete else "parcial",
             "comprobantes_count": visible_invoice_count,
             "total_ventas": str(sales_total),
+            "totales_mensuales": {
+                month: str(amount) for month, amount in monthly_totals.items()
+            },
         },
         prefer="return=minimal",
     )
@@ -550,11 +519,9 @@ async def search_invoices(
     visible_invoice_count = 0
     monthly_totals = _empty_months(start, end)
     pagination_complete = False
+    consultation_id = None
+    persistence_error = None
     async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as supabase:
-        await _require_owned_records(supabase, request, credentials.credentials)
-        consultation_id = await _create_consultation(
-            supabase, request, credentials.credentials, user_id, start, end
-        )
         try:
             visible_invoice_count, sales_total, browser_monthly_totals = (
                 await consult_sri_sales_totals_with_browser(
@@ -568,37 +535,39 @@ async def search_invoices(
                 if month in monthly_totals:
                     monthly_totals[month] = amount
         except SRIClientError as error:
-            await _mark_consultation_error(
-                supabase, consultation_id, credentials.credentials, str(error)
-            )
             raise HTTPException(status_code=502, detail=str(error)) from None
         except httpx.HTTPError:
-            await _mark_consultation_error(
-                supabase, consultation_id, credentials.credentials, "SRI consultation failed."
-            )
             logger.error("SRI consultation transport failed.")
             raise HTTPException(status_code=502, detail="SRI consultation failed.") from None
 
         try:
+            consultation_id = await _create_consultation(
+                supabase, request, credentials.credentials, user_id, start, end
+            )
             await _save_consultation(
                 supabase,
                 credentials.credentials,
                 consultation_id,
                 visible_invoice_count,
                 sales_total,
+                monthly_totals,
                 pagination_complete,
             )
         except HTTPException:
-            try:
-                await _mark_consultation_error(
-                    supabase,
-                    consultation_id,
-                    credentials.credentials,
-                    "Supabase could not finish persisting this consultation.",
-                )
-            except HTTPException:
-                logger.error("Supabase could not update the failed consultation status.")
-            raise
+            persistence_error = (
+                "La consulta al SRI se completó, pero no se pudo guardar el historial en Supabase."
+            )
+            logger.error("SRI consultation succeeded but Supabase persistence failed.")
+            if consultation_id is not None:
+                try:
+                    await _mark_consultation_error(
+                        supabase,
+                        consultation_id,
+                        credentials.credentials,
+                        "Supabase could not finish persisting this consultation.",
+                    )
+                except HTTPException:
+                    logger.error("Supabase could not update the failed consultation status.")
 
     pagination_note = (
         "Only visible FACTURA totals are included. SRI pagination is not complete, "
@@ -614,4 +583,5 @@ async def search_invoices(
         monthly_totals=monthly_totals,
         pagination_complete=False,
         pagination_note=pagination_note,
+        persistence_error=persistence_error,
     )

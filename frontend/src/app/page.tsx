@@ -5,7 +5,12 @@ import { FormEvent, Fragment, useCallback, useEffect, useRef, useState } from "r
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL ?? "";
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? "";
 
-type Session = { access_token: string; user: { id: string; email?: string } };
+type Session = {
+  access_token: string;
+  refresh_token?: string;
+  expires_at?: number;
+  user: { id: string; email?: string };
+};
 type Contribuyente = {
   id: string;
   ruc: string;
@@ -26,6 +31,7 @@ type Contribuyente = {
 };
 type Factura = {
   id: string;
+  cliente_id: string | null;
   clave_acceso: string | null;
   nombre_guardado: string | null;
   fecha_emision: string | null;
@@ -71,6 +77,29 @@ type Borrador = {
   datosContribuyente: Record<string, unknown> | null;
   motivoFallo: string | null;
 };
+type OpcionContribuyenteBorrador = {
+  ruc: string;
+  contribuyente: Contribuyente | undefined;
+  razonSocial: string | null;
+  datosOficiales: Record<string, unknown> | null;
+};
+type ResumenCompraMensual = {
+  id: string;
+  cliente_id: string;
+  periodo_mes: string;
+  comprobantes_count: number;
+  base_compras: number | string;
+  iva_compras: number | string;
+  total_compras: number | string;
+  retencion_iva: number | string;
+  retencion_renta: number | string;
+  base_nota_credito: number | string;
+  iva_nota_credito: number | string;
+  base_nota_debito: number | string;
+  iva_nota_debito: number | string;
+  detalle_tarifas: Array<{ tarifa: number; base: number; iva: number }>;
+};
+type ResumenCompraLote = Omit<ResumenCompraMensual, "id" | "cliente_id">;
 type XmlPreview = {
   tipoComprobante: string | null;
   compradorNombre: string | null;
@@ -112,8 +141,19 @@ type SeguimientoCliente = {
   fecha_declaracion: string | null;
   notas: string | null;
 };
+type CambioEstadoDeclaracion = {
+  cliente: Cliente;
+  estadoActual: "pendiente" | "declarado";
+};
+type AvisoComprobantesNuevos = {
+  cliente: Cliente | null;
+  clavesAcceso: string[];
+  contribuyenteRuc: string | null;
+  contribuyenteNombre: string | null;
+};
 type ComprobanteFacturador = {
   id: string;
+  cliente_id: string | null;
   contribuyente_id: string | null;
   clave_autorizacion: string;
   fecha_emision: string;
@@ -128,6 +168,18 @@ type ComprobanteFacturador = {
   retencion_renta: number | null;
   retencion_iva: number | null;
   impuestos: Array<{ tarifa: number; base_imponible: number; valor: number }>;
+};
+type ConsultaFacturador = {
+  id: string;
+  cliente_id: string | null;
+  contribuyente_id: string;
+  periodo_inicio: string;
+  periodo_fin: string;
+  estado: "completada" | "parcial";
+  comprobantes_count: number;
+  total_ventas: number | string;
+  totales_mensuales: Record<string, number | string>;
+  consultado_en: string;
 };
 type FacturadorInvoice = {
   date: string;
@@ -149,7 +201,7 @@ type FacturadorInvoice = {
 };
 type FacturadorResult = {
   detail?: string;
-  consulta_id: string;
+  consulta_id: string | null;
   period_start: string;
   period_end: string;
   visible_invoice_count?: number;
@@ -158,6 +210,7 @@ type FacturadorResult = {
   monthly_totals: Record<string, number>;
   pagination_complete: boolean;
   pagination_note: string;
+  persistence_error?: string | null;
 };
 
 function fechaEcuador() {
@@ -270,11 +323,152 @@ function mesNumeroDesdeClave(clave: string) {
 }
 
 function mesClaveDesdeFecha(value: string | null | undefined) {
-  if (!value) return null;
-  const isoDate = value.match(/^(\d{4})-(\d{2})/);
+  if (!value?.trim()) return null;
+  const date = value.trim();
+  const isoDate = date.match(/^(\d{4})-(\d{2})/);
   if (isoDate) return `${isoDate[1]}-${isoDate[2]}`;
-  const localDate = value.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-  return localDate ? `${localDate[3]}-${localDate[2].padStart(2, "0")}` : null;
+  const localDate = date.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:\b|T|\s)/);
+  if (!localDate) return null;
+  const month = Number(localDate[2]);
+  return month >= 1 && month <= 12
+    ? `${localDate[3]}-${String(month).padStart(2, "0")}`
+    : null;
+}
+
+function fechaOrdenable(value: string | null | undefined) {
+  if (!value?.trim()) return 0;
+  const date = value.trim();
+  const isoDate = date.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoDate) return Date.UTC(Number(isoDate[1]), Number(isoDate[2]) - 1, Number(isoDate[3]));
+  const localDate = date.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})/);
+  if (!localDate) return 0;
+  return Date.UTC(Number(localDate[3]), Number(localDate[2]) - 1, Number(localDate[1]));
+}
+
+function etiquetaMesComprobantes(value: string | null | undefined) {
+  const monthKey = mesClaveDesdeFecha(value);
+  if (!monthKey) return "MES SIN FECHA";
+  const [year, month] = monthKey.split("-").map(Number);
+  const monthName = new Intl.DateTimeFormat("es-EC", {
+    month: "long",
+    timeZone: "UTC",
+  }).format(new Date(Date.UTC(year, month - 1, 1)));
+  return `--- ${monthName} ${year} ---`;
+}
+
+function crearResumenesCompras(borradores: Borrador[]) {
+  type ResumenMutable = Omit<ResumenCompraLote, "periodo_mes" | "detalle_tarifas"> & {
+    periodo_mes: string;
+    comprobantes_count: number;
+    base_compras: number;
+    iva_compras: number;
+    total_compras: number;
+    retencion_iva: number;
+    retencion_renta: number;
+    base_nota_credito: number;
+    iva_nota_credito: number;
+    base_nota_debito: number;
+    iva_nota_debito: number;
+    detalle_tarifas: Map<number, { tarifa: number; base: number; iva: number }>;
+  };
+  const resumenes = new Map<string, ResumenMutable>();
+  const clavesAcceso: string[] = [];
+  const clavesProcesadas = new Set<string>();
+  let noProcesables = 0;
+  const redondear = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
+
+  for (const borrador of borradores) {
+    const clave = borrador.claveAcceso;
+    if (!clave || !/^\d{49}$/.test(clave) || !borrador.xmlRecibido || borrador.motivoFallo) {
+      noProcesables += 1;
+      continue;
+    }
+    if (clavesProcesadas.has(clave)) continue;
+
+    const mes = mesClaveDesdeFecha(borrador.fecha);
+    const preview = analizarXmlTemporal(borrador.xmlString, clave);
+    if (!mes || !preview) {
+      noProcesables += 1;
+      continue;
+    }
+
+    clavesProcesadas.add(clave);
+    const periodo = `${mes}-01`;
+    const summary = resumenes.get(mes) ?? {
+      periodo_mes: periodo,
+      comprobantes_count: 0,
+      base_compras: 0,
+      iva_compras: 0,
+      total_compras: 0,
+      retencion_iva: 0,
+      retencion_renta: 0,
+      base_nota_credito: 0,
+      iva_nota_credito: 0,
+      base_nota_debito: 0,
+      iva_nota_debito: 0,
+      detalle_tarifas: new Map<number, { tarifa: number; base: number; iva: number }>(),
+    };
+    const tipo = preview.tipoComprobante;
+    const codigo = clave.slice(8, 10);
+    const notaCredito = tipo === "NOTA_CREDITO" || codigo === "04";
+    const notaDebito = tipo === "NOTA_DEBITO" || codigo === "05";
+    const retencion = tipo === "RETENCION" || codigo === "07";
+    const impuestosIva = preview.impuestos.some((tax) => tax.codigo === "2")
+      ? preview.impuestos.filter((tax) => tax.codigo === "2")
+      : preview.impuestos.filter((tax) => tax.codigo === null);
+    const ivaImpuestos = impuestosIva.filter((tax) => tax.tarifa > 0);
+    const baseFactura = impuestosIva.length
+      ? impuestosIva.reduce((total, tax) => total + tax.base, 0)
+      : preview.base ?? 0;
+    const ivaFactura = ivaImpuestos.reduce((total, tax) => total + tax.valor, 0);
+
+    summary.comprobantes_count += 1;
+    if (notaCredito) {
+      summary.base_nota_credito = redondear(summary.base_nota_credito + Math.abs(baseFactura));
+      summary.iva_nota_credito = redondear(summary.iva_nota_credito + Math.abs(ivaFactura));
+    } else if (notaDebito) {
+      summary.base_nota_debito = redondear(summary.base_nota_debito + Math.abs(baseFactura));
+      summary.iva_nota_debito = redondear(summary.iva_nota_debito + Math.abs(ivaFactura));
+    } else if (retencion) {
+      summary.retencion_iva = redondear(summary.retencion_iva + (preview.retencionIva ?? 0));
+      summary.retencion_renta = redondear(summary.retencion_renta + (preview.retencionRenta ?? 0));
+    } else {
+      summary.base_compras = redondear(summary.base_compras + baseFactura);
+      summary.iva_compras = redondear(summary.iva_compras + ivaFactura);
+      summary.total_compras = redondear(summary.total_compras + (preview.totalNeto ?? baseFactura + ivaFactura));
+      for (const tax of impuestosIva) {
+        const detail = summary.detalle_tarifas.get(tax.tarifa) ?? { tarifa: tax.tarifa, base: 0, iva: 0 };
+        detail.base = redondear(detail.base + tax.base);
+        if (tax.tarifa > 0) detail.iva = redondear(detail.iva + tax.valor);
+        summary.detalle_tarifas.set(tax.tarifa, detail);
+      }
+    }
+    resumenes.set(mes, summary);
+    clavesAcceso.push(clave);
+  }
+
+  return {
+    clavesAcceso,
+    noProcesables,
+    resumenes: [...resumenes.values()].map((summary) => ({
+      ...summary,
+      detalle_tarifas: [...summary.detalle_tarifas.values()],
+    })),
+  };
+}
+
+function separarFechaHora(value: string | null | undefined) {
+  if (!value) return { fecha: "—", hora: null };
+  const separatorIndex = value.indexOf("T");
+  if (separatorIndex > 0) {
+    const hora = value.slice(separatorIndex + 1);
+    if (/^\d{1,2}:\d{2}/.test(hora)) {
+      return { fecha: value.slice(0, separatorIndex), hora };
+    }
+  }
+
+  const match = value.match(/^(.+?)\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]\.?m\.?)?)$/i);
+  return match ? { fecha: match[1], hora: match[2] } : { fecha: value, hora: null };
 }
 
 function etiquetaMesDesdeClave(clave: string, currentYear: number, monthNames: string[]) {
@@ -298,6 +492,28 @@ async function supabaseAuth(email: string, password: string): Promise<Session> {
   const data = await response.json();
   if (!response.ok) throw new Error(data.error_description ?? "No se pudo iniciar sesión.");
   return data;
+}
+
+async function supabaseRefreshSession(refreshToken: string | undefined): Promise<Session> {
+  if (!refreshToken) {
+    throw new Error("La sesión venció. Cierra sesión e inicia nuevamente para guardar el cliente.");
+  }
+  const response = await fetch(`${supabaseUrl}/auth/v1/token?grant_type=refresh_token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", apikey: supabaseAnonKey },
+    body: JSON.stringify({ refresh_token: refreshToken }),
+  });
+  const data = await response.json() as Partial<Session> & {
+    error_description?: string;
+    msg?: string;
+  };
+  if (!response.ok) {
+    throw new Error(data.error_description ?? data.msg ?? "No se pudo renovar la sesión de Supabase.");
+  }
+  if (!data.access_token || !data.refresh_token || !data.user?.id) {
+    throw new Error("Supabase devolvió una sesión renovada incompleta.");
+  }
+  return data as Session;
 }
 
 async function cargarContribuyentes(token: string): Promise<Contribuyente[]> {
@@ -331,9 +547,8 @@ function stringValue(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
 
-function officialValue(contributor: Contribuyente | undefined, keys: string[]) {
-  if (!contributor) return "—";
-  const official = contributor.datos_oficiales ?? {};
+function officialValue(official: Record<string, unknown> | null | undefined, keys: string[]) {
+  if (!official) return "—";
   for (const key of keys) {
     const value = key.split(".").reduce<unknown>((current, part) => (
       current && typeof current === "object" ? (current as Record<string, unknown>)[part] : undefined
@@ -600,23 +815,36 @@ function analizarXmlTemporal(xml: string | null, accessKey: string | null): XmlP
   }
 }
 
+const migrationHistorialClienteMessage =
+  "Falta aplicar la migración supabase/migrations/20261110150000_clientes_historial_contable.sql en Supabase para habilitar el historial por cliente.";
+
+function isMissingClientHistoryColumn(detail: string) {
+  return detail.includes('"code":"42703"')
+    && (detail.includes("cliente_id") || detail.includes("totales_mensuales"));
+}
+
 async function cargarFacturas(token: string): Promise<Factura[]> {
   const response = await fetch(
-    `${supabaseUrl}/rest/v1/facturas_sri?select=id,clave_acceso,nombre_guardado,fecha_emision,ruc_emisor,razon_social,contribuyente_ruc,tipo_comprobante,estado_extraccion,estado_analisis,motivo_fallo,guardado_en,contribuyente_id,xml_original,xml_parseado,facturas_totales(retencion_renta,retencion_iva,importe_total),facturas_impuestos(tarifa,base_imponible,valor),facturas_detalle(descripcion,cantidad,precio_unitario,subtotal)&order=guardado_en.desc`,
+    `${supabaseUrl}/rest/v1/facturas_sri?select=id,cliente_id,clave_acceso,nombre_guardado,fecha_emision,ruc_emisor,razon_social,contribuyente_ruc,tipo_comprobante,estado_extraccion,estado_analisis,motivo_fallo,guardado_en,contribuyente_id,xml_original,xml_parseado,facturas_totales(retencion_renta,retencion_iva,importe_total),facturas_impuestos(tarifa,base_imponible,valor),facturas_detalle(descripcion,cantidad,precio_unitario,subtotal)&order=guardado_en.desc`,
     { headers: { apikey: supabaseAnonKey, Authorization: `Bearer ${token}` } },
   );
-  if (!response.ok) throw new Error("No se pudieron cargar las facturas.");
+  if (!response.ok) {
+    const detail = await response.text();
+    if (isMissingClientHistoryColumn(detail)) throw new Error(migrationHistorialClienteMessage);
+    throw new Error(`No se pudieron cargar las facturas: ${detail || response.statusText}`);
+  }
   return response.json();
 }
 
 async function cargarBorradores(token: string): Promise<Borrador[]> {
   const response = await fetch(
-    `${supabaseUrl}/rest/v1/borradores_analisis?select=contribuyente_ruc,datos,updated_at&order=updated_at.desc`,
+    `${supabaseUrl}/rest/v1/borradores_analisis?select=contribuyente_ruc,cliente_identificacion,datos,updated_at&order=updated_at.desc`,
     { headers: { apikey: supabaseAnonKey, Authorization: `Bearer ${token}` } },
   );
   if (!response.ok) throw new Error("No se pudieron cargar los documentos temporales.");
   const filas = await response.json() as Array<{
     contribuyente_ruc?: string | null;
+    cliente_identificacion?: string | null;
     datos?: { items?: Array<Record<string, unknown>>; contribuyente?: Record<string, unknown> };
     updated_at?: string;
   }>;
@@ -626,7 +854,9 @@ async function cargarBorradores(token: string): Promise<Borrador[]> {
     ruc: typeof item.ruc === "string" ? item.ruc : null,
     razonSocial: typeof item.razonSocial === "string" ? item.razonSocial : null,
     fecha: typeof item.fecha === "string" ? item.fecha : null,
-    contribuyenteRuc: typeof item.contribuyenteRuc === "string" ? item.contribuyenteRuc : fila.contribuyente_ruc ?? null,
+    contribuyenteRuc: typeof item.contribuyenteRuc === "string"
+      ? item.contribuyenteRuc
+      : fila.contribuyente_ruc ?? fila.cliente_identificacion ?? null,
     xmlRecibido: typeof item.xmlString === "string" && item.xmlString.trim().length > 0,
     xmlString: typeof item.xmlString === "string" ? item.xmlString : null,
     recibidoEn: typeof item.recibidoEn === "string" ? item.recibidoEn : fila.updated_at ?? null,
@@ -639,7 +869,7 @@ async function cargarBorradores(token: string): Promise<Borrador[]> {
 
 async function cargarClientes(token: string): Promise<Cliente[]> {
   const response = await fetch(
-    `${supabaseUrl}/rest/v1/clientes?select=id,contribuyente_id,ruc,razon_social,correo,telefono,tipo_declaracion,notas,activo&order=razon_social.asc`,
+    `${supabaseUrl}/rest/v1/clientes?select=id,contribuyente_id,ruc,razon_social,correo,telefono,tipo_declaracion,notas,activo&activo=eq.true&order=razon_social.asc`,
     { headers: { apikey: supabaseAnonKey, Authorization: ["Bearer ", token].join("") } },
   );
   if (!response.ok) {
@@ -672,6 +902,69 @@ async function guardarCliente(token: string, userId: string, cliente: Omit<Clien
   const saved = await response.json() as Cliente[];
   if (!saved[0]) throw new Error("Supabase no devolvió el cliente guardado.");
   return saved[0];
+}
+
+async function cargarResumenesComprasCliente(
+  token: string,
+  clienteId: string,
+): Promise<ResumenCompraMensual[]> {
+  const response = await fetch(
+    `${supabaseUrl}/rest/v1/resumenes_compras_cliente?select=id,cliente_id,periodo_mes,comprobantes_count,base_compras,iva_compras,total_compras,retencion_iva,retencion_renta,base_nota_credito,iva_nota_credito,base_nota_debito,iva_nota_debito,detalle_tarifas&cliente_id=eq.${encodeURIComponent(clienteId)}&order=periodo_mes.asc`,
+    { headers: { apikey: supabaseAnonKey, Authorization: ["Bearer ", token].join("") } },
+  );
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`No se pudieron cargar los resúmenes de compras: ${detail || response.statusText}`);
+  }
+  return response.json();
+}
+
+async function guardarResumenesComprasCliente(
+  token: string,
+  clienteId: string,
+  clavesAcceso: string[],
+  resumenes: ResumenCompraLote[],
+): Promise<void> {
+  const response = await fetch(`${supabaseUrl}/rest/v1/rpc/guardar_resumenes_compras_cliente`, {
+    method: "POST",
+    headers: {
+      apikey: supabaseAnonKey,
+      Authorization: ["Bearer ", token].join(""),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      p_cliente_id: clienteId,
+      p_claves_acceso: clavesAcceso,
+      p_resumenes: resumenes,
+    }),
+  });
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`No se pudieron guardar los resúmenes de compras: ${detail || response.statusText}`);
+  }
+  await response.json();
+}
+
+async function archivarCliente(token: string, clienteId: string): Promise<void> {
+  const response = await fetch(
+    `${supabaseUrl}/rest/v1/clientes?id=eq.${encodeURIComponent(clienteId)}&activo=eq.true`,
+    {
+      method: "PATCH",
+      headers: {
+        apikey: supabaseAnonKey,
+        Authorization: ["Bearer ", token].join(""),
+        "Content-Type": "application/json",
+        Prefer: "return=representation",
+      },
+      body: JSON.stringify({ activo: false, actualizado_en: new Date().toISOString() }),
+    },
+  );
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`No se pudo archivar el cliente: ${detail || response.statusText}`);
+  }
+  const saved = await response.json() as Cliente[];
+  if (!saved[0]) throw new Error("No se pudo confirmar el archivado del cliente.");
 }
 
 async function cargarSeguimientosClientes(token: string): Promise<SeguimientoCliente[]> {
@@ -710,13 +1003,95 @@ async function guardarSeguimientoCliente(
   return saved[0];
 }
 
-async function cargarComprobantesFacturador(token: string, contribuyenteId: string): Promise<ComprobanteFacturador[]> {
+async function cargarComprobantesFacturador(
+  token: string,
+  contribuyenteId: string | null,
+  clienteId?: string,
+): Promise<ComprobanteFacturador[]> {
+  const filters = clienteId
+    ? `&cliente_id=eq.${encodeURIComponent(clienteId)}`
+    : contribuyenteId
+      ? `&contribuyente_id=eq.${encodeURIComponent(contribuyenteId)}`
+      : "";
+  if (!filters) return [];
   const response = await fetch(
-    `${supabaseUrl}/rest/v1/comprobantes_facturador?select=id,contribuyente_id,clave_autorizacion,fecha_emision,tipo_comprobante,numero_comprobante,identificacion_receptor,razon_social_receptor,valor_total,subtotal_0,subtotal_iva,valor_iva,retencion_renta,retencion_iva,impuestos&contribuyente_id=eq.${contribuyenteId}&order=fecha_emision.asc`,
+    `${supabaseUrl}/rest/v1/comprobantes_facturador?select=id,cliente_id,contribuyente_id,clave_autorizacion,fecha_emision,tipo_comprobante,numero_comprobante,identificacion_receptor,razon_social_receptor,valor_total,subtotal_0,subtotal_iva,valor_iva,retencion_renta,retencion_iva,impuestos${filters}&order=fecha_emision.asc`,
     { headers: { apikey: supabaseAnonKey, Authorization: ["Bearer ", token].join("") } },
   );
-  if (!response.ok) throw new Error("No se pudieron cargar comprobantes del facturador.");
+  if (!response.ok) {
+    const detail = await response.text();
+    if (isMissingClientHistoryColumn(detail)) throw new Error(migrationHistorialClienteMessage);
+    throw new Error(`No se pudieron cargar comprobantes del facturador: ${detail || response.statusText}`);
+  }
   return response.json();
+}
+
+async function cargarUltimaConsultaFacturador(
+  token: string,
+  contribuyenteId: string | null,
+  clienteId?: string,
+): Promise<ConsultaFacturador | null> {
+  const filters = [
+    contribuyenteId ? `&contribuyente_id=eq.${encodeURIComponent(contribuyenteId)}` : "",
+    clienteId ? `&cliente_id=eq.${encodeURIComponent(clienteId)}` : "",
+  ].join("");
+  if (!filters) return null;
+  const response = await fetch(
+    `${supabaseUrl}/rest/v1/consultas_facturador?select=id,cliente_id,contribuyente_id,periodo_inicio,periodo_fin,estado,comprobantes_count,total_ventas,totales_mensuales,consultado_en${filters}&estado=in.(completada,parcial)&order=consultado_en.desc&limit=1`,
+    { headers: { apikey: supabaseAnonKey, Authorization: ["Bearer ", token].join("") } },
+  );
+  if (!response.ok) {
+    const detail = await response.text();
+    if (isMissingClientHistoryColumn(detail)) throw new Error(migrationHistorialClienteMessage);
+    throw new Error(`No se pudo cargar el historial del Facturador: ${detail || response.statusText}`);
+  }
+  const consultas = await response.json() as ConsultaFacturador[];
+  return consultas[0] ?? null;
+}
+
+async function cargarDatosFacturadorPersistidos(
+  token: string,
+  contribuyenteId: string | null,
+  clienteId?: string,
+): Promise<FacturadorResult | null> {
+  const [comprobantes, consulta] = await Promise.all([
+    cargarComprobantesFacturador(token, contribuyenteId, clienteId),
+    cargarUltimaConsultaFacturador(token, contribuyenteId, clienteId),
+  ]);
+  if (!comprobantes.length && !consulta) return null;
+
+  const comprobantesResult = comprobantes.length
+    ? comprobantesToFacturadorResult(comprobantes)
+    : null;
+  if (!consulta) return comprobantesResult;
+
+  const salesTotal = Number(consulta.total_ventas);
+  if (!Number.isFinite(salesTotal)) {
+    throw new Error("El historial del Facturador contiene un total de ventas inválido.");
+  }
+  const monthlyTotals = Object.fromEntries(
+    Object.entries(consulta.totales_mensuales ?? {}).map(([month, amount]) => {
+      const numericAmount = Number(amount);
+      if (!/^\d{4}-\d{2}$/.test(month) || !Number.isFinite(numericAmount)) {
+        throw new Error("El historial del Facturador contiene un total mensual inválido.");
+      }
+      return [month, numericAmount];
+    }),
+  );
+
+  return {
+    consulta_id: consulta.id,
+    period_start: consulta.periodo_inicio,
+    period_end: consulta.periodo_fin,
+    visible_invoice_count: consulta.comprobantes_count,
+    invoices: comprobantesResult?.invoices ?? [],
+    sales_total: salesTotal,
+    monthly_totals: Object.keys(monthlyTotals).length
+      ? monthlyTotals
+      : comprobantesResult?.monthly_totals ?? {},
+    pagination_complete: consulta.estado === "completada",
+    pagination_note: "Resumen de la consulta guardado en Supabase.",
+  };
 }
 
 function comprobantesToFacturadorResult(comprobantes: ComprobanteFacturador[], consultaId = "db"): FacturadorResult {
@@ -848,6 +1223,11 @@ export default function Home() {
     }
   }
 
+  function actualizarSesion(nuevaSesion: Session) {
+    window.localStorage.setItem("sysconsa_session", JSON.stringify(nuevaSesion));
+    setSession(nuevaSesion);
+  }
+
   function cerrarSesion() {
     window.localStorage.removeItem("sysconsa_session");
     setSession(null);
@@ -858,7 +1238,7 @@ export default function Home() {
   }
 
   if (session) {
-    return <Dashboard session={session} contribuyentes={contribuyentes} facturas={facturas} borradores={borradores} clientes={clientes} seguimientos={seguimientos} onRefreshData={refreshData} onLogout={cerrarSesion} onClientSaved={(cliente) => setClientes((current) => [...current.filter((item) => item.id !== cliente.id), cliente])} onSeguimientoSaved={(seguimiento) => setSeguimientos((current) => [...current.filter((item) => !(item.cliente_id === seguimiento.cliente_id && item.tipo_declaracion === seguimiento.tipo_declaracion && item.periodo_inicio === seguimiento.periodo_inicio && item.periodo_fin === seguimiento.periodo_fin)), seguimiento])} />;
+    return <Dashboard session={session} contribuyentes={contribuyentes} facturas={facturas} borradores={borradores} clientes={clientes} seguimientos={seguimientos} onRefreshData={refreshData} onLogout={cerrarSesion} onSessionUpdated={actualizarSesion} onClientSaved={(cliente) => setClientes((current) => [...current.filter((item) => item.id !== cliente.id), cliente])} onClientArchived={(clienteId) => setClientes((current) => current.filter((item) => item.id !== clienteId))} onSeguimientoSaved={(seguimiento) => setSeguimientos((current) => [...current.filter((item) => !(item.cliente_id === seguimiento.cliente_id && item.tipo_declaracion === seguimiento.tipo_declaracion && item.periodo_inicio === seguimiento.periodo_inicio && item.periodo_fin === seguimiento.periodo_fin)), seguimiento])} />;
   }
 
   return (
@@ -911,7 +1291,7 @@ export default function Home() {
   );
 }
 
-function Dashboard({ session, contribuyentes, facturas, borradores, clientes, seguimientos, onRefreshData, onLogout, onClientSaved, onSeguimientoSaved }: { session: Session; contribuyentes: Contribuyente[]; facturas: Factura[]; borradores: Borrador[]; clientes: Cliente[]; seguimientos: SeguimientoCliente[]; onRefreshData: (token: string) => Promise<void>; onLogout: () => void; onClientSaved: (cliente: Cliente) => void; onSeguimientoSaved: (seguimiento: SeguimientoCliente) => void }) {
+function Dashboard({ session, contribuyentes, facturas, borradores, clientes, seguimientos, onRefreshData, onLogout, onSessionUpdated, onClientSaved, onClientArchived, onSeguimientoSaved }: { session: Session; contribuyentes: Contribuyente[]; facturas: Factura[]; borradores: Borrador[]; clientes: Cliente[]; seguimientos: SeguimientoCliente[]; onRefreshData: (token: string) => Promise<void>; onLogout: () => void; onSessionUpdated: (session: Session) => void; onClientSaved: (cliente: Cliente) => void; onClientArchived: (clienteId: string) => void; onSeguimientoSaved: (seguimiento: SeguimientoCliente) => void }) {
   const [activeView, setActiveView] = useState<"procesador" | "clientes" | "plantillas" | "soporte">("procesador");
   const [documentMode, setDocumentMode] = useState<"purchases" | "issued">("purchases");
   const [messageTemplate, setMessageTemplate] = useState("Estimado(a) {nombre}, le saludamos de Sysconsa. Le recordamos que su declaración del SRI vence el {dia_limite}. Por favor envíenos sus comprobantes a tiempo.");
@@ -921,11 +1301,19 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
   const [showAuditPanel, setShowAuditPanel] = useState(false);
   const [sriClientId, setSriClientId] = useState("");
   const [sriResultFromDb, setSriResultFromDb] = useState(false);
+  const [viewingClientId, setViewingClientId] = useState<string | null>(null);
+  const [resumenesCompras, setResumenesCompras] = useState<ResumenCompraMensual[]>([]);
+  const [cargandoResumenesCompras, setCargandoResumenesCompras] = useState(false);
+  const purchaseSummaryRequest = useRef(0);
+  const [avisoComprobantesNuevos, setAvisoComprobantesNuevos] = useState<AvisoComprobantesNuevos | null>(null);
+  const [reiniciandoContabilidad, setReiniciandoContabilidad] = useState(false);
+  const [errorReinicioContabilidad, setErrorReinicioContabilidad] = useState("");
 
   // Estados del Facturador SRI
   const [sriUsername, setSriUsername] = useState("");
   const [sriPassword, setSriPassword] = useState("");
   const [sriContributorId, setSriContributorId] = useState("");
+  const [selectedDraftRuc, setSelectedDraftRuc] = useState("");
   const [sriResult, setSriResult] = useState<FacturadorResult | null>(null);
   const [sriError, setSriError] = useState("");
   const [sriLoading, setSriLoading] = useState(false);
@@ -940,7 +1328,12 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
   const [dataUpdatedAt, setDataUpdatedAt] = useState<Date | null>(null);
   const [refreshingData, setRefreshingData] = useState(false);
   const [selectedAccessKeys, setSelectedAccessKeys] = useState<string[]>([]);
-  const previousPurchaseSelection = useRef({ contributorId: "", keys: [] as string[] });
+  const previousPurchaseSelection = useRef({
+    contributorId: null as string | null,
+    contributorRuc: null as string | null,
+    scopeId: null as string | null,
+    keys: [] as string[],
+  });
   const [invoiceSearch, setInvoiceSearch] = useState("");
   const [selectedContributorId, setSelectedContributorId] = useState("");
   const [clientRuc, setClientRuc] = useState("");
@@ -951,53 +1344,121 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
   const [clientNotes, setClientNotes] = useState("");
   const [showClientForm, setShowClientForm] = useState(false);
   const [clientError, setClientError] = useState("");
+  const [clientSaveNotice, setClientSaveNotice] = useState("");
   const [savingClient, setSavingClient] = useState(false);
+  const [savingPurchaseSummaries, setSavingPurchaseSummaries] = useState(false);
   const [clientStatusError, setClientStatusError] = useState("");
   const [savingDeclarationClientId, setSavingDeclarationClientId] = useState<string | null>(null);
+  const [cambioEstadoDeclaracion, setCambioEstadoDeclaracion] = useState<CambioEstadoDeclaracion | null>(null);
+  const [clienteParaArchivar, setClienteParaArchivar] = useState<Cliente | null>(null);
+  const [archivandoClienteId, setArchivandoClienteId] = useState<string | null>(null);
+  const [clientActionError, setClientActionError] = useState("");
   const [showContributorDetails, setShowContributorDetails] = useState(false);
 
-  const activeContributorId = sriContributorId || contribuyentes[0]?.id || "";
+  const draftContributorRucs = new Set(
+    borradores.map((borrador) => borrador.contribuyenteRuc).filter((ruc): ruc is string => Boolean(ruc)),
+  );
+  const draftContributorOptions: OpcionContribuyenteBorrador[] = [...draftContributorRucs].map((ruc) => {
+    const borrador = borradores.find((item) => item.contribuyenteRuc === ruc);
+    const datos = borrador?.datosContribuyente ?? null;
+    const rawOfficial = datos?.datosOficiales;
+    const datosOficiales = rawOfficial && typeof rawOfficial === "object"
+      ? rawOfficial as Record<string, unknown>
+      : datos;
+    const contribuyente = contribuyentes.find((item) => item.ruc === ruc);
+    return {
+      ruc,
+      contribuyente,
+      razonSocial: contribuyente?.razon_social ?? stringValue(datos?.razonSocial),
+      datosOficiales,
+    };
+  });
+  const viewingClient = clientes.find((cliente) => cliente.id === viewingClientId) ?? null;
+  const viewingContributor = viewingClient
+    ? contribuyentes.find((item) => item.id === viewingClient.contribuyente_id)
+      ?? contribuyentes.find((item) => item.ruc === viewingClient.ruc)
+    : undefined;
+  const selectedDraftOption = viewingClient
+    ? draftContributorOptions.find((option) => option.ruc === viewingClient.ruc)
+    : draftContributorOptions.find((option) => option.ruc === selectedDraftRuc)
+      ?? draftContributorOptions.find((option) => option.contribuyente?.id === sriContributorId)
+      ?? draftContributorOptions[0];
+  const selectedContributor = viewingClient
+    ? viewingContributor ?? selectedDraftOption?.contribuyente
+    : contribuyentes.find((item) => item.id === sriContributorId)
+      ?? selectedDraftOption?.contribuyente;
+  const activeContributorId = viewingClient
+    ? viewingContributor?.id ?? null
+    : selectedContributor?.id ?? null;
+  const activeContributorRuc = viewingClient?.ruc
+    ?? selectedContributor?.ruc
+    ?? selectedDraftOption?.ruc
+    ?? null;
+  const selectedContributorOfficial = selectedContributor?.datos_oficiales
+    ?? selectedDraftOption?.datosOficiales
+    ?? null;
+  const officialContributorName = officialValue(selectedContributorOfficial, ["razonSocial"]);
+  const selectedContributorName = selectedContributor?.razon_social
+    ?? viewingClient?.razon_social
+    ?? (officialContributorName !== "—" ? officialContributorName : selectedDraftOption?.razonSocial)
+    ?? null;
+  const activeClient = viewingClient ?? clientes.find((cliente) => (
+    Boolean(activeContributorRuc && cliente.ruc === activeContributorRuc)
+  )) ?? clientes.find((cliente) => cliente.contribuyente_id === activeContributorId);
+  const purchaseMonthKeys = resumenesCompras
+    .map((summary) => mesClaveDesdeFecha(summary.periodo_mes))
+    .filter((month): month is string => month !== null);
+  const analysisMonthKeys = [...new Set([
+    ...Object.keys(sriResult?.monthly_totals ?? {}),
+    ...purchaseMonthKeys,
+  ])].sort();
 
   useEffect(() => {
-    const contributor = contribuyentes.find((item) => item.id === activeContributorId);
-    if (contributor) setSriUsername(contributor.ruc);
-  }, [activeContributorId, contribuyentes]);
+    if (activeContributorRuc) setSriUsername(activeContributorRuc);
+  }, [activeContributorRuc]);
 
   useEffect(() => {
-    if (!activeContributorId) return;
+    if (!activeContributorId && !activeClient) return;
     let cancelled = false;
     setSriResult(null);
     setSriResultFromDb(false);
-    cargarComprobantesFacturador(session.access_token, activeContributorId)
-      .then((comprobantes) => {
-        if (cancelled || !comprobantes.length) return;
-        setSriResult(comprobantesToFacturadorResult(comprobantes));
+    setDataRefreshError("");
+    cargarDatosFacturadorPersistidos(session.access_token, activeContributorId, activeClient?.id)
+      .then((result) => {
+        if (cancelled || !result) return;
+        setSriResult(result);
         setSriResultFromDb(true);
       })
-      .catch(() => {});
+      .catch((exception: unknown) => {
+        if (!cancelled) {
+          setDataRefreshError(exception instanceof Error ? exception.message : "No se pudo cargar el historial del Facturador.");
+        }
+      });
     return () => { cancelled = true; };
-  }, [activeContributorId, session.access_token]);
+  }, [activeClient?.id, activeContributorId, session.access_token]);
 
   // Cuando se carga el resultado, seleccionar todos los meses por defecto
   useEffect(() => {
-    if (sriResult && Object.keys(sriResult.monthly_totals).length > 0) {
-      const currentYearMonths = Object.keys(sriResult.monthly_totals)
+    if (analysisMonthKeys.length > 0) {
+      const currentYearMonths = analysisMonthKeys
         .filter((month) => month.startsWith(`${fechaEcuador().year}-`));
       setSelectedMonths(currentYearMonths);
     }
-  }, [sriResult]);
+  }, [analysisMonthKeys.join("|")]);
 
   // FUNCIÓN CLAVE: Login y carga automática de TODO el año
   async function handleLoginAndLoad(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (sriLoading) return;
 
-    if (!sriUsername.trim() || !sriPassword) {
-      setSriError("Ingresa el RUC y la clave del Facturador para continuar.");
+    const contributorRuc = activeContributorRuc?.trim();
+    if (!contributorRuc || !sriPassword) {
+      setSriError("Selecciona un contribuyente con RUC e ingresa la clave del Facturador.");
       return;
     }
-
     setSriLoading(true);
     setSriError("");
+    setSriUsername(contributorRuc);
 
     try {
       const configuredApiUrl = (process.env.NEXT_PUBLIC_FACTURADOR_API_URL ?? "").trim();
@@ -1023,14 +1484,14 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
         );
       }
 
-      const contributorId = sriContributorId || contribuyentes[0]?.id;
-      if (!contributorId) throw new Error("Selecciona el contribuyente");
+      const contributorId = activeContributorId;
 
       // Cargar TODO el año automáticamente
       const payload = {
-        username: sriUsername.trim(),
+        username: contributorRuc,
         password: sriPassword,
         contribuyente_id: contributorId,
+        cliente_id: activeClient?.id ?? null,
         period: "year_to_date",
         year: String(fechaEcuador().year),
       };
@@ -1103,15 +1564,15 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     setSriPassword("");
     setSriError("");
     setSelectedMonths([]);
-    if (activeContributorId) {
-      cargarComprobantesFacturador(session.access_token, activeContributorId)
-        .then((comprobantes) => {
-          if (comprobantes.length) {
-            setSriResult(comprobantesToFacturadorResult(comprobantes));
-            setSriResultFromDb(true);
-          }
+    if (activeContributorId || activeClient) {
+      cargarDatosFacturadorPersistidos(session.access_token, activeContributorId, activeClient?.id)
+        .then((result) => {
+          setSriResult(result);
+          setSriResultFromDb(Boolean(result));
         })
-        .catch(() => {});
+        .catch((exception: unknown) => {
+          setDataRefreshError(exception instanceof Error ? exception.message : "No se pudo cargar el historial del Facturador.");
+        });
     }
   }
 
@@ -1130,8 +1591,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
   }
 
   function toggleAllMonths() {
-    if (!sriResult) return;
-    const allMonths = Object.keys(sriResult.monthly_totals)
+    const allMonths = analysisMonthKeys
       .filter((month) => month.startsWith(`${fechaEcuador().year}-`));
     if (allMonths.every((month) => selectedMonths.includes(month))) {
       setSelectedMonths([]);
@@ -1142,12 +1602,15 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
 
   // Calcular totales según el modo de visualización
   const getFilteredTotals = () => {
-    if (!sriResult) return { total: 0, displayData: [] as Array<{ key: string; label: string; amount: number; sublabel: string }> };
+    if (!sriResult && purchaseMonthKeys.length === 0) {
+      return { total: 0, displayData: [] as Array<{ key: string; label: string; amount: number; sublabel: string }> };
+    }
 
     const currentYearPrefix = `${fechaEcuador().year}-`;
     const monthlyTotals = Object.fromEntries(
-      Object.entries(sriResult.monthly_totals)
-        .filter(([month]) => month.startsWith(currentYearPrefix)),
+      analysisMonthKeys
+        .filter((month) => month.startsWith(currentYearPrefix))
+        .map((month) => [month, Number(sriResult?.monthly_totals[month] ?? 0)]),
     );
     const monthNames = ["ENERO", "FEBRERO", "MARZO", "ABRIL", "MAYO", "JUNIO", "JULIO", "AGOSTO", "SEPTIEMBRE", "OCTUBRE", "NOVIEMBRE", "DICIEMBRE"];
     const currentYear = fechaEcuador().year;
@@ -1198,11 +1661,11 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     viewMode === "month"
       ? selectedMonths
       : viewMode === "semester"
-        ? Object.keys(sriResult?.monthly_totals ?? {}).filter((month) => {
+        ? analysisMonthKeys.filter((month) => {
             const number = mesNumeroDesdeClave(month);
             return number !== null && selectedSemesters.includes(number <= 6 ? "S1" : "S2");
           })
-        : Object.keys(sriResult?.monthly_totals ?? {})
+        : analysisMonthKeys
           .filter((month) => month.startsWith(`${fechaEcuador().year}-`)),
   );
 
@@ -1216,6 +1679,125 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
       setDataRefreshError(exception instanceof Error ? exception.message : "No se pudieron actualizar los comprobantes.");
     } finally {
       setRefreshingData(false);
+    }
+  }
+
+  async function guardarResumenSeleccionado() {
+    if (!activeClient) {
+      setDataRefreshError("Guarda primero la ficha de este cliente para asociar sus resúmenes.");
+      return;
+    }
+
+    const selectedDrafts = borradores.filter(
+        (borrador) => Boolean(
+          borrador.contribuyenteRuc === activeClient.ruc
+          && borrador.claveAcceso
+          && selectedAccessKeys.includes(borrador.claveAcceso),
+        ),
+    );
+    const lote = crearResumenesCompras(selectedDrafts);
+    if (lote.clavesAcceso.length === 0) {
+      setDataRefreshError("No hay comprobantes seleccionados con XML y fecha válidos para resumir.");
+      return;
+    }
+
+    setSavingPurchaseSummaries(true);
+    setDataRefreshError("");
+    try {
+      await guardarResumenesComprasCliente(
+        session.access_token,
+        activeClient.id,
+        lote.clavesAcceso,
+        lote.resumenes,
+      );
+      setResumenesCompras(await cargarResumenesComprasCliente(session.access_token, activeClient.id));
+      await onRefreshData(session.access_token);
+      setSelectedAccessKeys((current) => current.filter((key) => !lote.clavesAcceso.includes(key)));
+      const count = lote.resumenes.reduce((total, summary) => total + summary.comprobantes_count, 0);
+      setClientSaveNotice(
+        `Se guardó el resumen mensual de ${count} comprobantes; no se almacenaron facturas individuales.${lote.noProcesables > 0 ? ` ${lote.noProcesables} comprobantes sin XML o fecha válida quedaron fuera.` : ""}`,
+      );
+    } catch (exception) {
+      setDataRefreshError(exception instanceof Error ? exception.message : "No se pudieron guardar los resúmenes seleccionados.");
+    } finally {
+      setSavingPurchaseSummaries(false);
+    }
+  }
+
+  function analizarNuevosComprobantes() {
+    if (!avisoComprobantesNuevos) return;
+    setViewingClientId(null);
+    setSelectedDraftRuc(avisoComprobantesNuevos.contribuyenteRuc ?? "");
+    setSriContributorId(
+      draftContributorOptions.find((option) => option.ruc === avisoComprobantesNuevos.contribuyenteRuc)
+        ?.contribuyente?.id ?? "",
+    );
+    setSelectedAccessKeys(avisoComprobantesNuevos.clavesAcceso);
+    setDocumentMode("purchases");
+    setActiveView("procesador");
+    setAvisoComprobantesNuevos(null);
+    setErrorReinicioContabilidad("");
+  }
+
+  function crearFichaDesdeAviso() {
+    if (!avisoComprobantesNuevos?.contribuyenteRuc) return;
+    const option = draftContributorOptions.find(
+      (item) => item.ruc === avisoComprobantesNuevos.contribuyenteRuc,
+    );
+    setViewingClientId(null);
+    setSelectedDraftRuc(avisoComprobantesNuevos.contribuyenteRuc);
+    setSriContributorId(option?.contribuyente?.id ?? "");
+    setSelectedContributorId(option?.contribuyente?.id ?? "");
+    setClientRuc(avisoComprobantesNuevos.contribuyenteRuc);
+    setClientName(avisoComprobantesNuevos.contribuyenteNombre ?? option?.razonSocial ?? "");
+    setClientError("");
+    setClientSaveNotice("");
+    setSelectedAccessKeys(avisoComprobantesNuevos.clavesAcceso);
+    setAvisoComprobantesNuevos(null);
+    setShowClientForm(true);
+  }
+
+  async function iniciarNuevaContabilidad() {
+    const aviso = avisoComprobantesNuevos;
+    const cliente = aviso?.cliente;
+    if (!cliente) return;
+
+    setReiniciandoContabilidad(true);
+    setErrorReinicioContabilidad("");
+    let reinicioCompletado = false;
+    try {
+      const response = await fetch(`${supabaseUrl}/rest/v1/rpc/reiniciar_contabilidad_cliente`, {
+        method: "POST",
+        headers: {
+          apikey: supabaseAnonKey,
+          Authorization: `Bearer ${session.access_token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ p_cliente_id: cliente.id }),
+      });
+      if (!response.ok) {
+        const detail = await response.text();
+        throw new Error(detail || response.statusText);
+      }
+
+      reinicioCompletado = true;
+      setSelectedAccessKeys(aviso.clavesAcceso);
+      setAvisoComprobantesNuevos(null);
+      setDocumentMode("purchases");
+      setActiveView("procesador");
+      await onRefreshData(session.access_token);
+      const result = await cargarDatosFacturadorPersistidos(session.access_token, activeContributorId, cliente.id);
+      setSriResult(result);
+      setSriResultFromDb(Boolean(result));
+    } catch (exception) {
+      const detail = exception instanceof Error ? exception.message : "Error desconocido.";
+      if (reinicioCompletado) {
+        setDataRefreshError(`La contabilidad se reinició, pero no se pudo actualizar la pantalla: ${detail}`);
+      } else {
+        setErrorReinicioContabilidad(`No se pudo iniciar una nueva contabilidad: ${detail}`);
+      }
+    } finally {
+      setReiniciandoContabilidad(false);
     }
   }
 
@@ -1236,16 +1818,28 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     }
   }
 
+  function abrirFichaClienteDelContribuyente() {
+    setSelectedContributorId(selectedContributor?.id ?? "");
+    setClientRuc(activeContributorRuc ?? "");
+    setClientName(selectedContributorName ?? "");
+    setClientError("");
+    setShowClientForm(true);
+  }
+
   async function submitClient(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setSavingClient(true);
     setClientError("");
+    setClientSaveNotice("");
     const normalizedPhone = normalizarTelefonoEcuador(clientPhone).trim();
     const selectedContributor = contribuyentes.find(
       (item) => item.id === selectedContributorId && item.ruc === clientRuc.trim(),
-    );
+    ) ?? contribuyentes.find((item) => item.ruc === clientRuc.trim());
+    let clienteGuardado = false;
     try {
-      const saved = await guardarCliente(session.access_token, session.user.id, {
+      const activeSession = await supabaseRefreshSession(session.refresh_token);
+      onSessionUpdated(activeSession);
+      const saved = await guardarCliente(activeSession.access_token, activeSession.user.id, {
         contribuyente_id: selectedContributor?.id ?? null,
         ruc: clientRuc.trim(),
         razon_social: clientName.trim(),
@@ -1255,6 +1849,37 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
         notas: clientNotes.trim() || null,
       });
       onClientSaved(saved);
+      clienteGuardado = true;
+
+      const borradoresActuales = await cargarBorradores(activeSession.access_token);
+      const borradoresCliente = borradoresActuales.filter(
+        (borrador) => borrador.contribuyenteRuc === saved.ruc,
+      );
+      const resumenLote = crearResumenesCompras(borradoresCliente);
+      if (resumenLote.clavesAcceso.length > 0) {
+        await guardarResumenesComprasCliente(
+          activeSession.access_token,
+          saved.id,
+          resumenLote.clavesAcceso,
+          resumenLote.resumenes,
+        );
+      }
+      const loadedPurchaseSummaries = await cargarResumenesComprasCliente(
+        activeSession.access_token,
+        saved.id,
+      );
+      setResumenesCompras(loadedPurchaseSummaries);
+      await onRefreshData(activeSession.access_token);
+
+      const cantidadResumida = resumenLote.resumenes.reduce(
+        (total, resumen) => total + resumen.comprobantes_count,
+        0,
+      );
+      setClientSaveNotice(
+        cantidadResumida > 0 || resumenLote.noProcesables > 0
+          ? `Cliente guardado. Se almacenaron resúmenes mensuales de ${cantidadResumida} comprobantes; no se guardaron facturas individuales.${resumenLote.noProcesables > 0 ? ` ${resumenLote.noProcesables} comprobantes sin XML válido o fecha reconocible no se incluyeron.` : ""}`
+          : "Cliente guardado. No había comprobantes listos para crear resúmenes mensuales.",
+      );
       setShowClientForm(false);
       setSelectedContributorId("");
       setClientRuc("");
@@ -1264,7 +1889,12 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
       setDeclarationType("mensual");
       setClientNotes("");
     } catch (exception) {
-      setClientError(exception instanceof Error ? exception.message : "No se pudo guardar el cliente.");
+      const detail = exception instanceof Error ? exception.message : "Error desconocido.";
+      setClientError(
+        clienteGuardado
+          ? `El cliente quedó guardado, pero sus comprobantes no se confirmaron como permanentes: ${detail}`
+          : `No se pudo guardar el cliente: ${detail}`,
+      );
     } finally {
       setSavingClient(false);
     }
@@ -1283,6 +1913,33 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     setShowClientForm(true);
   }
 
+  function verClienteEnDashboard(cliente: Cliente) {
+    const contributor = contribuyentes.find((item) => item.id === cliente.contribuyente_id)
+      ?? contribuyentes.find((item) => item.ruc === cliente.ruc);
+    setSriContributorId(contributor?.id ?? "");
+    setViewingClientId(cliente.id);
+    setResumenesCompras([]);
+    setCargandoResumenesCompras(true);
+    setActiveView("procesador");
+    setDocumentMode("purchases");
+    const requestId = ++purchaseSummaryRequest.current;
+    cargarResumenesComprasCliente(session.access_token, cliente.id)
+      .then((summaries) => {
+        if (purchaseSummaryRequest.current === requestId) setResumenesCompras(summaries);
+      })
+      .catch((exception: unknown) => {
+        if (purchaseSummaryRequest.current === requestId) {
+          setDataRefreshError(
+            exception instanceof Error ? exception.message : "No se pudieron cargar los resúmenes guardados.",
+          );
+        }
+      })
+      .finally(() => {
+        if (purchaseSummaryRequest.current === requestId) setCargandoResumenesCompras(false);
+      });
+    void refreshDashboardData();
+  }
+
   function construirMensaje(cliente: Cliente) {
     const dueDate = fechaMaximaDeclaracion(cliente.tipo_declaracion, cliente.ruc)?.fecha;
     return messageTemplate
@@ -1291,20 +1948,30 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
       .replaceAll("{dia_limite}", dueDate ? formatearFecha(dueDate) : "no disponible");
   }
 
-  async function marcarDeclaracion(cliente: Cliente) {
+  function solicitarCambioEstadoDeclaracion(
+    cliente: Cliente,
+    estadoActual: "pendiente" | "declarado",
+  ) {
+    setClientStatusError("");
+    setCambioEstadoDeclaracion({ cliente, estadoActual });
+  }
+
+  async function confirmarCambioEstadoDeclaracion() {
+    if (!cambioEstadoDeclaracion) return;
+    const { cliente, estadoActual } = cambioEstadoDeclaracion;
     const due = fechaMaximaDeclaracion(cliente.tipo_declaracion, cliente.ruc);
     if (!due) {
       setClientStatusError(`No se puede calcular el vencimiento de ${cliente.razon_social}: verifica su RUC.`);
       return;
     }
+
     const existing = seguimientos.find((item) => (
       item.cliente_id === cliente.id
       && item.tipo_declaracion === cliente.tipo_declaracion
       && item.periodo_inicio === due.periodoInicio
       && item.periodo_fin === due.periodoFin
     ));
-    if (existing?.estado === "declarado") return;
-
+    const nextState = estadoActual === "declarado" ? "pendiente" : "declarado";
     setSavingDeclarationClientId(cliente.id);
     setClientStatusError("");
     try {
@@ -1314,11 +1981,14 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
         tipo_declaracion: cliente.tipo_declaracion,
         periodo_inicio: due.periodoInicio,
         periodo_fin: due.periodoFin,
-        estado: "declarado",
-        fecha_declaracion: fechaIsoDesdeUTC(today.year, today.month, today.day),
+        estado: nextState,
+        fecha_declaracion: nextState === "declarado"
+          ? fechaIsoDesdeUTC(today.year, today.month, today.day)
+          : null,
         notas: existing?.notas ?? null,
       });
       onSeguimientoSaved(seguimiento);
+      setCambioEstadoDeclaracion(null);
     } catch (exception) {
       setClientStatusError(exception instanceof Error ? exception.message : "No se pudo actualizar la declaración.");
     } finally {
@@ -1326,12 +1996,33 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     }
   }
 
+  async function confirmarArchivadoCliente() {
+    if (!clienteParaArchivar) return;
+    setArchivandoClienteId(clienteParaArchivar.id);
+    setClientActionError("");
+    try {
+      await archivarCliente(session.access_token, clienteParaArchivar.id);
+      onClientArchived(clienteParaArchivar.id);
+      if (sriClientId === clienteParaArchivar.id) setSriClientId("");
+      setClienteParaArchivar(null);
+    } catch (exception) {
+      setClientActionError(exception instanceof Error ? exception.message : "No se pudo archivar el cliente.");
+    } finally {
+      setArchivandoClienteId(null);
+    }
+  }
+
   function notificarCliente(cliente: Cliente, canal: "email" | "whatsapp") {
     const message = construirMensaje(cliente);
     if (canal === "email") {
       if (!cliente.correo) return;
-      const subject = encodeURIComponent("Recordatorio de declaración SRI");
-      window.location.href = `mailto:${encodeURIComponent(cliente.correo)}?subject=${subject}&body=${encodeURIComponent(message)}`;
+      const composeUrl = new URL("https://mail.google.com/mail/");
+      composeUrl.searchParams.set("view", "cm");
+      composeUrl.searchParams.set("fs", "1");
+      composeUrl.searchParams.set("to", cliente.correo);
+      composeUrl.searchParams.set("su", "Recordatorio de declaración SRI");
+      composeUrl.searchParams.set("body", message);
+      window.open(composeUrl.toString(), "_blank", "noopener,noreferrer");
       return;
     }
     const phone = (cliente.telefono ?? "").replace(/\D/g, "");
@@ -1340,27 +2031,69 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
   }
 
   const maxConsultationDate = ayerEcuadorISO();
-  const selectedContributor = contribuyentes.find((item) => item.id === activeContributorId);
   const seguimientoPorCliente = seguimientoRecientePorCliente(seguimientos);
   const selectedContributorClients = clientes.filter(
-    (cliente) => cliente.contribuyente_id === activeContributorId,
+    (cliente) => cliente.contribuyente_id === activeContributorId
+      || (activeContributorRuc && cliente.ruc === activeContributorRuc),
   );
   const visibleFacturas = facturas.filter(
-    (factura) => !activeContributorId
-      || factura.contribuyente_id === activeContributorId
-      || (!factura.contribuyente_id && factura.contribuyente_ruc === selectedContributor?.ruc),
+    (factura) => viewingClient
+      ? factura.cliente_id === viewingClient.id
+        || (!factura.cliente_id && (
+          factura.contribuyente_id === viewingContributor?.id
+          || factura.contribuyente_ruc === viewingClient.ruc
+        ))
+      : !activeContributorId
+        ? !activeContributorRuc || factura.contribuyente_ruc === activeContributorRuc
+        : factura.contribuyente_id === activeContributorId
+          || factura.contribuyente_ruc === activeContributorRuc,
   );
   const visibleBorradores = borradores.filter(
-    (borrador) => !activeContributorId
-      || borrador.contribuyenteRuc === selectedContributor?.ruc,
+    (borrador) => viewingClient
+      ? borrador.contribuyenteRuc === viewingClient.ruc
+      : !activeContributorRuc || borrador.contribuyenteRuc === activeContributorRuc,
   );
   const normalizedInvoiceSearch = invoiceSearch.replace(/\D/g, "");
   const matchesInvoiceNumber = (accessKey: string | null) => (
     !normalizedInvoiceSearch
       || (accessKey?.slice(24, 39) ?? "").includes(normalizedInvoiceSearch)
   );
-  const tableFacturas = visibleFacturas.filter((factura) => matchesInvoiceNumber(factura.clave_acceso));
-  const tableBorradores = visibleBorradores.filter((borrador) => matchesInvoiceNumber(borrador.claveAcceso));
+  const savedAccessKeys = new Set(visibleFacturas.map((factura) => factura.clave_acceso).filter((key): key is string => Boolean(key)));
+  const tableFacturas = visibleFacturas
+    .filter((factura) => matchesInvoiceNumber(factura.clave_acceso))
+    .sort((a, b) => fechaOrdenable(a.fecha_emision ?? a.guardado_en) - fechaOrdenable(b.fecha_emision ?? b.guardado_en));
+  const tableBorradores = visibleBorradores
+    .filter((borrador) => matchesInvoiceNumber(borrador.claveAcceso))
+    .filter((borrador) => !borrador.claveAcceso || !savedAccessKeys.has(borrador.claveAcceso))
+    .sort((a, b) => fechaOrdenable(a.fecha) - fechaOrdenable(b.fecha));
+  const groupedInvoices = new Map<string, {
+    saved: Factura[];
+    drafts: Borrador[];
+    summaries: ResumenCompraMensual[];
+  }>();
+  for (const factura of tableFacturas) {
+    const month = mesClaveDesdeFecha(factura.fecha_emision ?? factura.guardado_en) ?? "sin-fecha";
+    const group = groupedInvoices.get(month) ?? { saved: [], drafts: [], summaries: [] };
+    group.saved.push(factura);
+    groupedInvoices.set(month, group);
+  }
+  for (const borrador of tableBorradores) {
+    const month = mesClaveDesdeFecha(borrador.fecha) ?? "sin-fecha";
+    const group = groupedInvoices.get(month) ?? { saved: [], drafts: [], summaries: [] };
+    group.drafts.push(borrador);
+    groupedInvoices.set(month, group);
+  }
+  for (const summary of resumenesCompras) {
+    const month = mesClaveDesdeFecha(summary.periodo_mes) ?? "sin-fecha";
+    const group = groupedInvoices.get(month) ?? { saved: [], drafts: [], summaries: [] };
+    group.summaries.push(summary);
+    groupedInvoices.set(month, group);
+  }
+  const invoiceMonthGroups = [...groupedInvoices.entries()].sort(([monthA], [monthB]) => {
+    if (monthA === "sin-fecha") return 1;
+    if (monthB === "sin-fecha") return -1;
+    return monthA.localeCompare(monthB);
+  });
   const selectableAccessKeys = [
     ...tableFacturas.flatMap((factura) => (
       factura.clave_acceso && factura.estado_extraccion === "XML_OBTENIDO" ? [factura.clave_acceso] : []
@@ -1369,6 +2102,9 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
       borrador.claveAcceso && borrador.xmlRecibido && !borrador.motivoFallo ? [borrador.claveAcceso] : []
     )),
   ];
+  const selectedClientDraftCount = tableBorradores.filter(
+    (borrador) => Boolean(borrador.claveAcceso && selectedAccessKeys.includes(borrador.claveAcceso)),
+  ).length;
   const contributorSelectableAccessKeys = [
     ...visibleFacturas.flatMap((factura) => (
       factura.clave_acceso && factura.estado_extraccion === "XML_OBTENIDO" ? [factura.clave_acceso] : []
@@ -1381,18 +2117,60 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
   useEffect(() => {
     const previous = previousPurchaseSelection.current;
     const keys = purchaseKeySignature ? purchaseKeySignature.split("|") : [];
-    const contributorChanged = previous.contributorId !== activeContributorId;
-    if (!contributorChanged && previous.keys.join("|") === purchaseKeySignature) return;
+    const contributorChanged = previous.contributorId !== activeContributorId
+      || previous.contributorRuc !== activeContributorRuc;
+    const scopeId = viewingClient?.id ?? activeContributorId ?? activeContributorRuc;
+    const scopeChanged = previous.scopeId !== scopeId;
+    if (!contributorChanged && !scopeChanged && previous.keys.join("|") === purchaseKeySignature) return;
 
-    previousPurchaseSelection.current = { contributorId: activeContributorId, keys };
+    previousPurchaseSelection.current = {
+      contributorId: activeContributorId,
+      contributorRuc: activeContributorRuc,
+      scopeId,
+      keys,
+    };
     const validKeys = new Set(keys);
     const previouslyKnownKeys = new Set(previous.keys);
-    const newKeys = keys.filter((key) => !previouslyKnownKeys.has(key));
+    const savedKeys = new Set(
+      visibleFacturas
+        .map((factura) => factura.clave_acceso)
+        .filter((key): key is string => Boolean(key)),
+    );
+    const newlyArrivedDraftKeys = keys.filter(
+      (key) => !previouslyKnownKeys.has(key) && !savedKeys.has(key),
+    );
+    const newlyVisibleSavedKeys = keys.filter(
+      (key) => !previouslyKnownKeys.has(key) && savedKeys.has(key),
+    );
     setSelectedAccessKeys((selected) => {
+      if (viewingClient && scopeChanged) return [...savedKeys];
       if (contributorChanged) return keys;
-      return [...selected.filter((key) => validKeys.has(key)), ...newKeys];
+      return [...new Set([
+        ...selected.filter((key) => validKeys.has(key) && !newlyArrivedDraftKeys.includes(key)),
+        ...newlyVisibleSavedKeys,
+      ])];
     });
-  }, [activeContributorId, purchaseKeySignature]);
+    if (!scopeChanged && !contributorChanged && newlyArrivedDraftKeys.length > 0) {
+      const firstDraft = borradores.find((draft) => (
+        draft.claveAcceso && newlyArrivedDraftKeys.includes(draft.claveAcceso)
+      ));
+      const datosOficiales = firstDraft?.datosContribuyente;
+      const rawOfficial = datosOficiales?.datosOficiales;
+      const official = rawOfficial && typeof rawOfficial === "object"
+        ? rawOfficial as Record<string, unknown>
+        : datosOficiales;
+      const officialName = officialValue(official, ["razonSocial"]);
+      const contribuyenteRuc = firstDraft?.contribuyenteRuc ?? activeContributorRuc;
+      setAvisoComprobantesNuevos({
+        cliente: activeClient ?? clientes.find((client) => client.ruc === contribuyenteRuc) ?? null,
+        clavesAcceso: newlyArrivedDraftKeys,
+        contribuyenteRuc,
+        contribuyenteNombre: officialName !== "—"
+          ? officialName
+          : selectedContributorName,
+      });
+    }
+  }, [activeClient, activeContributorId, activeContributorRuc, borradores, clientes, purchaseKeySignature, selectedContributorName, viewingClient, visibleFacturas]);
 
   const purchaseSummary = {
     base: 0,
@@ -1418,10 +2196,10 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
       });
     }
   };
-  for (const factura of facturas) {
+  for (const factura of visibleFacturas) {
     registerBuyer(factura.contribuyente_ruc, analizarXmlTemporal(factura.xml_original, factura.clave_acceso));
   }
-  for (const borrador of borradores) {
+  for (const borrador of visibleBorradores) {
     registerBuyer(borrador.contribuyenteRuc, analizarXmlTemporal(borrador.xmlString, borrador.claveAcceso));
   }
   const addPurchaseSummary = (
@@ -1526,6 +2304,33 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
       null,
     );
   }
+  if (viewingClient) {
+    for (const summary of resumenesCompras) {
+      const month = mesClaveDesdeFecha(summary.periodo_mes);
+      if (!month || !comparisonMonths.has(month)) continue;
+      purchaseSummary.base += toCents(Number(summary.base_compras));
+      purchaseSummary.iva += toCents(Number(summary.iva_compras));
+      purchaseSummary.total += toCents(Number(summary.total_compras));
+      purchaseSummary.notaCreditoIva += toCents(Number(summary.iva_nota_credito));
+      purchaseSummary.notaDebitoIva += toCents(Number(summary.iva_nota_debito));
+      purchaseSummary.retencionIva += toCents(Number(summary.retencion_iva));
+      purchaseSummary.retencionRenta += toCents(Number(summary.retencion_renta));
+      for (const detail of summary.detalle_tarifas ?? []) {
+        purchaseSummary.baseAtRate.set(
+          Number(detail.tarifa),
+          (purchaseSummary.baseAtRate.get(Number(detail.tarifa)) ?? 0)
+            + toCents(Number(detail.base)),
+        );
+        if (Number(detail.iva) > 0) {
+          purchaseSummary.ivaAtRate.set(
+            Number(detail.tarifa),
+            (purchaseSummary.ivaAtRate.get(Number(detail.tarifa)) ?? 0)
+              + toCents(Number(detail.iva)),
+          );
+        }
+      }
+    }
+  }
   const buyerForRuc = (ruc: string) => buyerByContributorRuc.get(ruc)
     ?? [...buyerByContributorRuc.values()].find((buyer) => (
       buyer.identificacion
@@ -1538,14 +2343,14 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     ...visibleFacturas.map((factura) => analizarXmlTemporal(factura.xml_original, factura.clave_acceso)),
     ...visibleBorradores.map((borrador) => analizarXmlTemporal(borrador.xmlString, borrador.claveAcceso)),
   ].find((preview) => preview?.compradorNombre);
-  const selectedBuyer = visibleBuyer?.compradorNombre
+  const selectedBuyer = (activeContributorRuc
+    ? buyerForRuc(activeContributorRuc)
+    : null) ?? (visibleBuyer?.compradorNombre
     ? {
         nombre: visibleBuyer.compradorNombre,
         identificacion: visibleBuyer.compradorIdentificacion,
       }
-    : selectedContributor?.ruc
-      ? buyerForRuc(selectedContributor.ruc) ?? null
-      : [...buyerByContributorRuc.values()][0] ?? null;
+    : [...buyerByContributorRuc.values()][0] ?? null);
   const purchaseRates = [0, 5, 8, 15];
   const allSelectableSelected = selectableAccessKeys.length > 0
     && selectableAccessKeys.every((key) => selectedAccessKeys.includes(key));
@@ -1617,7 +2422,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
         <button type="button" aria-label="Cerrar menú" className="fixed inset-0 z-30 bg-slate-900/50 lg:hidden" onClick={() => setSidebarMobileOpen(false)} />
       )}
 
-      <aside className={`z-40 flex shrink-0 flex-col justify-between bg-slate-900 text-slate-300 shadow-xl transition-all duration-200 ${sidebarCollapsed ? "w-[4.25rem]" : "w-56"} ${sidebarMobileOpen ? "fixed inset-y-0 left-0 w-64" : "hidden lg:flex"}`}>
+      <aside className={`z-40 flex shrink-0 flex-col justify-between bg-slate-900 text-slate-300 shadow-xl transition-all duration-200 ${sidebarCollapsed ? "w-[4.25rem]" : "w-52"} ${sidebarMobileOpen ? "fixed inset-y-0 left-0 w-64" : "hidden lg:flex"}`}>
         <div>
           <div className={`flex items-center border-b border-slate-800 bg-slate-950 ${sidebarCollapsed && !sidebarMobileOpen ? "justify-center p-3" : "gap-3 p-4"}`}>
             <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-lg font-bold text-white shadow-lg shadow-blue-500/30">S</span>
@@ -1652,7 +2457,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
             <div className="flex shrink-0 items-center gap-1.5">
               {activeView === "procesador" && (
                 <>
-                  <button type="button" onClick={() => { selectContributor(activeContributorId); setShowClientForm(true); }} className="rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[10px] font-bold text-white hover:bg-emerald-700 sm:px-3">+ Cliente</button>
+                  <button type="button" disabled={!activeContributorRuc} onClick={abrirFichaClienteDelContribuyente} className="rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[10px] font-bold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50 sm:px-3">+ Cliente</button>
                 </>
               )}
               <button type="button" onClick={onLogout} className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-[10px] font-semibold text-slate-600 hover:bg-slate-50 sm:px-3">Salir</button>
@@ -1660,22 +2465,41 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
           </div>
         </header>
 
+        {clientSaveNotice && <div role="status" className="mx-4 mt-3 flex shrink-0 items-start justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900 sm:mx-5">
+          <p>{clientSaveNotice}</p>
+          <button type="button" onClick={() => setClientSaveNotice("")} aria-label="Cerrar aviso" className="font-bold text-emerald-700">×</button>
+        </div>}
+
         {activeView === "procesador" && (
           <div className="flex min-h-0 flex-1 overflow-hidden">
             <div className="flex min-w-0 flex-1 flex-col gap-4 overflow-y-auto p-4 sm:p-5">
 
               <section className="shrink-0">
+                {viewingClient && <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs">
+                  <p className="font-semibold text-blue-900">Dashboard del cliente: {viewingClient.razon_social}</p>
+                  <button type="button" onClick={() => {
+                    setViewingClientId(null);
+                    setSelectedDraftRuc(draftContributorOptions[0]?.ruc ?? "");
+                    setSriContributorId(draftContributorOptions[0]?.contribuyente?.id ?? "");
+                  }} className="rounded-md border border-blue-200 bg-white px-2.5 py-1 font-bold text-blue-700 hover:bg-blue-100">Volver a comprobantes en borrador</button>
+                </div>}
                 <div className="rounded-xl border border-slate-800 bg-slate-900 p-3.5 text-white shadow-md">
                   <div className="flex flex-col justify-between gap-2 border-b border-slate-800 pb-2 md:flex-row md:items-center">
                     <div className="min-w-0">
                       <label htmlFor="selected-contributor" className="block text-[10px] font-bold uppercase tracking-wider text-blue-400">Contribuyente seleccionado</label>
-                      <select id="selected-contributor" value={activeContributorId} onChange={(event) => setSriContributorId(event.target.value)} className="mt-1 block w-full max-w-2xl truncate bg-transparent text-lg font-black tracking-tight text-white outline-none">
+                      <select id="selected-contributor" value={viewingClient ? "" : activeContributorRuc ?? ""} onChange={(event) => {
+                        const option = draftContributorOptions.find((item) => item.ruc === event.target.value);
+                        setViewingClientId(null);
+                        setSelectedDraftRuc(event.target.value);
+                        setSriContributorId(option?.contribuyente?.id ?? "");
+                      }} className="mt-1 block w-full max-w-2xl truncate bg-transparent text-lg font-black tracking-tight text-white outline-none">
                         <option value="" className="text-slate-900">Selecciona un contribuyente</option>
-                        {contribuyentes.map((item) => <option key={item.id} value={item.id} className="text-slate-900">{buyerForRuc(item.ruc)?.nombre ?? item.razon_social ?? "Sin razón social"}</option>)}
+                        {draftContributorOptions.map((item) => <option key={item.ruc} value={item.ruc} className="text-slate-900">{item.razonSocial ?? "Contribuyente"}</option>)}
                       </select>
+                      {draftContributorOptions.length === 0 && !viewingClient && <p className="mt-1 text-[10px] text-slate-400">No hay comprobantes en borrador con RUC identificable.</p>}
                     </div>
                     <div className="flex items-center gap-2">
-                      <div className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1 text-right"><p className="text-[9px] font-semibold uppercase text-slate-400">{selectedBuyer?.identificacion ? "Identificación comprador" : "Número de RUC"}</p><p className="font-mono text-base font-bold tracking-wider text-amber-400">{selectedBuyer?.identificacion ?? selectedContributor?.ruc ?? "—"}</p></div>
+                      <div className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1 text-right"><p className="text-[9px] font-semibold uppercase text-slate-400">RUC del contribuyente</p><p className="font-mono text-base font-bold tracking-wider text-amber-400">{activeContributorRuc ?? "—"}</p></div>
                       <button type="button" onClick={() => setShowContributorDetails((current) => !current)} className="flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-[10px] font-bold text-slate-300 hover:bg-slate-700">
                         {showContributorDetails ? "Ocultar detalles" : "Ver detalles"}
                         <span className={`transition-transform ${showContributorDetails ? "rotate-180" : ""}`}>▾</span>
@@ -1685,28 +2509,22 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                   {showContributorDetails && (
                     <div className="grid grid-cols-2 gap-2 text-xs md:grid-cols-4 xl:grid-cols-8">
                       {[
-                        // Datos principales del contribuyente
-                        ["Identificación comprador", selectedBuyer?.identificacion ?? selectedContributor?.ruc ?? "—"],
-                        ["Razón Social", selectedBuyer?.nombre ?? selectedContributor?.razon_social ?? "—"],
-                        ["Estado", selectedContributor?.estado ?? "—"],
-                        ["Actividad Principal", selectedContributor?.actividad_principal ?? "—"],
-                        ["Tipo Contribuyente", selectedContributor?.tipo_contribuyente ?? "—"],
-                        ["Régimen", selectedContributor?.regimen ?? "—"],
-                        ["Obligado Contab.", selectedContributor?.obligado_contabilidad ?? "—"],
-                        ["Agente Retención", selectedContributor?.agente_retencion ?? "—"],
-                        ["Contrib. Especial", selectedContributor?.contribuyente_especial ?? "—"],
-                        ["Categoría", selectedContributor?.categoria ?? "—"],
-                        ["F. Inicio Activ.", selectedContributor?.fecha_inicio_actividades ?? "—"],
-                        ["F. Actualización", selectedContributor?.fecha_actualizacion ?? "—"],
-                        ["F. Cese Activ.", selectedContributor?.fecha_cese_actividades ?? "—"],
-                        ["F. Reinicio Activ.", selectedContributor?.fecha_reinicio_actividades ?? "—"],
-
-                        // Datos oficiales (datos_oficiales)
-                        ["Of. Representantes", officialValue(selectedContributor, ["representantesLegales"])],
-                        ["Of. Estado RUC", officialValue(selectedContributor, ["estadoContribuyenteRuc"])],
-                        ["Of. trans. Inexistente", officialValue(selectedContributor, ["transaccionesInexistente"])],
-                        ["Of. Obl. Contab.", officialValue(selectedContributor, ["obligadoLlevarContabilidad"])],
-                      ].map(([label, value]) => <div key={label} className="min-w-0 rounded-lg border border-slate-800 bg-slate-800/60 p-2"><span className="block text-[9px] font-medium uppercase text-slate-400">{label}</span><span className="block font-bold text-slate-200">{value}</span></div>)}
+                        ["Razón Social", selectedContributorName ?? selectedBuyer?.nombre ?? "—"],
+                        ["Estado", selectedContributor?.estado ?? officialValue(selectedContributorOfficial, ["estado", "estadoContribuyenteRuc"])],
+                        ["Actividad Principal", selectedContributor?.actividad_principal ?? officialValue(selectedContributorOfficial, ["actividadPrincipal", "actividadEconomicaPrincipal"])],
+                        ["Tipo Contribuyente", selectedContributor?.tipo_contribuyente ?? officialValue(selectedContributorOfficial, ["tipoContribuyente"])],
+                        ["Régimen", selectedContributor?.regimen ?? officialValue(selectedContributorOfficial, ["regimen"])],
+                        ["Obligado Contab.", selectedContributor?.obligado_contabilidad ?? officialValue(selectedContributorOfficial, ["obligadoContabilidad", "obligadoLlevarContabilidad"])],
+                        ["Agente Retención", selectedContributor?.agente_retencion ?? officialValue(selectedContributorOfficial, ["agenteRetencion"])],
+                        ["Contrib. Especial", selectedContributor?.contribuyente_especial ?? officialValue(selectedContributorOfficial, ["contribuyenteEspecial"])],
+                        ["Categoría", selectedContributor?.categoria ?? officialValue(selectedContributorOfficial, ["categoria"])],
+                        ["F. Inicio Activ.", selectedContributor?.fecha_inicio_actividades ?? officialValue(selectedContributorOfficial, ["fechaInicioActividades", "informacionFechasContribuyente.fechaInicioActividades"])],
+                        ["F. Actualización", selectedContributor?.fecha_actualizacion ?? officialValue(selectedContributorOfficial, ["fechaActualizacion", "informacionFechasContribuyente.fechaActualizacion"])],
+                        ["F. Cese Activ.", selectedContributor?.fecha_cese_actividades ?? officialValue(selectedContributorOfficial, ["fechaCeseActividades", "informacionFechasContribuyente.fechaCese"])],
+                        ["F. Reinicio Activ.", selectedContributor?.fecha_reinicio_actividades ?? officialValue(selectedContributorOfficial, ["fechaReinicioActividades", "informacionFechasContribuyente.fechaReinicioActividades"])],
+                        ["Representantes", officialValue(selectedContributorOfficial, ["representantesLegales"])],
+                        ["Transacciones inexistentes", officialValue(selectedContributorOfficial, ["transaccionesInexistente"])],
+                      ].map(([label, value]) => <div key={label} className="min-w-0 rounded-lg border border-slate-800 bg-slate-800/60 p-2"><span className="block text-[9px] font-medium uppercase text-slate-400">{label}</span><span className="block min-w-0 break-words font-bold leading-relaxed text-slate-200 [overflow-wrap:anywhere]">{value}</span></div>)}
                     </div>
                   )}
                 </div>
@@ -1748,9 +2566,13 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
 
               {documentMode === "purchases" && (
               <section className="flex min-h-[500px] flex-1 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-                  <div className="flex items-center justify-between bg-slate-900 px-4 py-3 text-white">
-                    <div><h2 className="text-xs font-bold uppercase tracking-wider">Comprobantes Cargados (Compras & Notas)</h2><p className="mt-1 text-[10px] text-slate-400">{dataRefreshError || (dataUpdatedAt ? `Actualizado ${dataUpdatedAt.toLocaleTimeString("es-EC")}` : "Usa Actualizar para consultar los datos más recientes.")}</p></div>
-                    <div className="flex items-center gap-3"><span className="font-mono text-xs text-slate-400">{visibleFacturas.length + visibleBorradores.length} documentos</span><button type="button" onClick={() => void refreshDashboardData()} disabled={refreshingData} className="rounded-lg border border-slate-700 px-3 py-1.5 text-[10px] font-bold text-white hover:bg-slate-800 disabled:opacity-50">{refreshingData ? "Actualizando…" : "Actualizar"}</button></div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-900 px-4 py-3 text-white">
+                    <div><h2 className="text-xs font-bold uppercase tracking-wider">{viewingClient ? "Resúmenes de Compras por Mes" : "Comprobantes Cargados (Compras & Notas)"}</h2><p className="mt-1 text-[10px] text-slate-400">{dataRefreshError || (dataUpdatedAt ? `Actualizado ${dataUpdatedAt.toLocaleTimeString("es-EC")}` : "Usa Actualizar para consultar los datos más recientes.")}</p></div>
+                    <div className="flex items-center gap-3">
+                      {activeClient && selectedClientDraftCount > 0 && <button type="button" onClick={() => void guardarResumenSeleccionado()} disabled={savingPurchaseSummaries} className="rounded-lg bg-blue-600 px-3 py-1.5 text-[10px] font-bold text-white hover:bg-blue-700 disabled:opacity-50">{savingPurchaseSummaries ? "Guardando resumen…" : `Guardar resumen (${selectedClientDraftCount})`}</button>}
+                      <span className="font-mono text-xs text-slate-400">{tableFacturas.length + tableBorradores.length + (viewingClient ? resumenesCompras.reduce((total, summary) => total + summary.comprobantes_count, 0) : 0)} documentos</span>
+                      <button type="button" onClick={() => void refreshDashboardData()} disabled={refreshingData} className="rounded-lg border border-slate-700 px-3 py-1.5 text-[10px] font-bold text-white hover:bg-slate-800 disabled:opacity-50">{refreshingData ? "Actualizando…" : "Actualizar"}</button>
+                    </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-3 border-b border-slate-200 bg-slate-50 px-3 py-2">
                     <label className="flex min-w-56 flex-1 items-center gap-2 sm:max-w-xs">
@@ -1763,10 +2585,39 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                     </label>
                   </div>
                   <div className="flex-1 overflow-auto">
-                    <table className="w-full min-w-[960px] border-collapse text-left text-[11px]">
-                      <thead className="sticky top-0 bg-slate-100 text-[10px] font-bold uppercase text-slate-600"><tr><th className="w-9 px-2 py-2 text-center">SEL</th><th className="w-20 px-2 py-2">FECHA</th><th className="w-24 px-2 py-2">NÚMERO</th><th className="w-28 px-2 py-2">TIPO</th><th className="px-2 py-2">EMISOR / PRODUCTOS Y TARIFAS</th><th className="w-20 px-2 py-2 text-right">TOTAL BASE</th><th className="w-16 px-2 py-2 text-right">IVA TOTAL</th><th className="w-20 px-2 py-2 text-right">RETENCIÓN</th><th className="w-20 px-2 py-2 text-right">TOTAL NETO</th></tr></thead>
+                    {viewingClient && cargandoResumenesCompras && <p className="border-b border-blue-100 bg-blue-50 px-3 py-2 text-xs text-blue-800">Cargando resúmenes guardados…</p>}
+                    <table className="w-full min-w-[960px] table-fixed border-collapse text-left text-[11px]">
+                      <thead className="sticky top-0 bg-slate-100 text-[10px] font-bold uppercase text-slate-600"><tr><th className="w-9 px-2 py-2 text-center">SEL</th><th className="w-24 px-2 py-2">FECHA</th><th className="w-32 px-2 py-2">NÚMERO</th><th className="w-24 px-2 py-2 text-center">TIPO</th><th className="px-2 py-2">EMISOR / PRODUCTOS Y TARIFAS</th><th className="w-20 px-2 py-2 text-right">TOTAL BASE</th><th className="w-16 px-2 py-2 text-right">IVA TOTAL</th><th className="w-20 px-2 py-2 text-right">RETENCIÓN</th><th className="w-20 px-2 py-2 text-right">TOTAL NETO</th></tr></thead>
                       <tbody className="divide-y divide-slate-200">
-                        {tableFacturas.map((factura) => {
+                        {invoiceMonthGroups.map(([month, group]) => <Fragment key={month}>
+                          <tr className="border-y border-slate-300 bg-slate-100">
+                            <td colSpan={9} className="px-3 py-1.5 text-[10px] font-black uppercase tracking-wide text-slate-600">{etiquetaMesComprobantes(month === "sin-fecha" ? null : `${month}-01`)}</td>
+                          </tr>
+                          {group.summaries.map((summary) => {
+                            const taxesByRate = new Map<number, { base: number; iva: number }>();
+                            for (const detail of summary.detalle_tarifas ?? []) {
+                              const current = taxesByRate.get(Number(detail.tarifa)) ?? { base: 0, iva: 0 };
+                              current.base += Number(detail.base);
+                              current.iva += Number(detail.iva);
+                              taxesByRate.set(Number(detail.tarifa), current);
+                            }
+                            return <tr key={`purchase-summary-${summary.id}`} className="bg-blue-50/60">
+                              <td className="px-2 py-2 text-center text-slate-400">Σ</td>
+                              <td className="whitespace-nowrap px-4 py-2 font-mono text-slate-600">{etiquetaMesComprobantes(summary.periodo_mes)}</td>
+                              <td className="px-2 py-2 font-bold text-blue-800">{summary.comprobantes_count} resumidos</td>
+                              <td className="px-4 py-2"><span className="rounded bg-blue-100 px-1.5 py-1 text-[9px] font-bold uppercase text-blue-800">Resumen mensual</span></td>
+                              <td className="px-2 py-2">
+                                <span className="block text-[10px] font-semibold text-slate-700">Bases e IVA por tarifa</span>
+                                <div className="mt-1 flex flex-wrap gap-1">{[...taxesByRate.entries()].sort(([rateA], [rateB]) => rateA - rateB).map(([rate, values]) => <span key={`${summary.id}-rate-${rate}`} className="rounded bg-white px-1.5 py-0.5 text-[9px] font-semibold text-slate-600">{rate}% Base {formatearMonto(values.base)} · IVA {formatearMonto(values.iva)}</span>)}</div>
+                                {(Number(summary.base_nota_credito) > 0 || Number(summary.iva_nota_credito) > 0 || Number(summary.base_nota_debito) > 0 || Number(summary.iva_nota_debito) > 0) && <span className="mt-1 block text-[9px] text-slate-600">Notas: crédito base {formatearMonto(summary.base_nota_credito)} · IVA {formatearMonto(summary.iva_nota_credito)}; débito base {formatearMonto(summary.base_nota_debito)} · IVA {formatearMonto(summary.iva_nota_debito)}</span>}
+                              </td>
+                              <td className="whitespace-nowrap px-2 py-2 text-right font-mono">{formatearMonto(summary.base_compras)}</td>
+                              <td className="whitespace-nowrap px-2 py-2 text-right font-mono text-purple-700">{formatearMonto(summary.iva_compras)}</td>
+                              <td className="whitespace-nowrap px-2 py-2 text-right font-mono text-amber-700"><span className="block">IVA {formatearMonto(summary.retencion_iva)}</span><span className="block text-[9px]">Renta {formatearMonto(summary.retencion_renta)}</span></td>
+                              <td className="whitespace-nowrap px-2 py-2 text-right font-mono font-bold">{formatearMonto(summary.total_compras)}</td>
+                            </tr>;
+                          })}
+                          {group.saved.map((factura) => {
                           const accessKey = factura.clave_acceso;
                           const preview = analizarXmlTemporal(factura.xml_original, accessKey);
                           const savedTaxes = factura.facturas_impuestos ?? [];
@@ -1790,18 +2641,22 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                             : analyzedWithholding ?? preview?.retencion ?? null;
                           const totalNeto = preview?.totalNeto ?? totals?.importe_total ?? null;
                           const products = factura.facturas_detalle ?? [];
+                          const dateTime = separarFechaHora(factura.fecha_emision ?? factura.guardado_en);
                           return <tr key={`saved-${factura.id}`} className="transition hover:bg-slate-50">
                             <td className="px-2 py-2 text-center"><input aria-label={`Seleccionar factura ${accessKey ?? factura.id}`} type="checkbox" disabled={!accessKey} checked={Boolean(accessKey && selectedAccessKeys.includes(accessKey))} onChange={(event) => accessKey && toggleInvoiceSelection(accessKey, event.target.checked)} /></td>
-                            <td className="whitespace-nowrap px-2 py-2 font-mono text-slate-600">{factura.fecha_emision ? formatearFecha(factura.fecha_emision) : formatearFecha(factura.guardado_en)}</td>
+                            <td className="px-2 py-2 font-mono text-slate-600">
+                              <span className="block whitespace-nowrap">{factura.fecha_emision ? formatearFecha(dateTime.fecha) : formatearFecha(dateTime.fecha)}</span>
+                              {dateTime.hora && <span className="mt-0.5 block whitespace-nowrap text-[9px] text-slate-400">{dateTime.hora}</span>}
+                            </td>
                             <td className="whitespace-nowrap px-2 py-2 font-mono text-slate-700">{accessKey?.slice(24, 39) ?? "—"}</td>
-                            <td className="px-2 py-2"><span className={`whitespace-nowrap rounded px-1.5 py-1 text-[9px] font-bold uppercase ${claseTipoComprobante(preview?.tipoComprobante ?? factura.tipo_comprobante, accessKey)}`}>{etiquetaTipoComprobante(preview?.tipoComprobante ?? factura.tipo_comprobante, accessKey)}</span></td>
-                            <td className="px-2 py-2">
-                              <span className="font-bold text-slate-800">{factura.razon_social ?? factura.nombre_guardado ?? "—"}</span>
+                            <td className="max-w-0 px-2 py-2 text-center"><span className={`inline-block max-w-full break-words rounded px-1 py-1 text-[8px] font-bold uppercase leading-tight ${claseTipoComprobante(preview?.tipoComprobante ?? factura.tipo_comprobante, accessKey)}`}>{etiquetaTipoComprobante(preview?.tipoComprobante ?? factura.tipo_comprobante, accessKey)}</span></td>
+                            <td className="min-w-0 px-2 py-2">
+                              <span className="block break-words font-bold text-slate-800 [overflow-wrap:anywhere]">{factura.razon_social ?? factura.nombre_guardado ?? "—"}</span>
                               <span className="block text-[10px] text-slate-500">{factura.ruc_emisor ?? factura.contribuyente_ruc ?? ""}</span>
-                              {products.length > 0 && <ul className="mt-1 space-y-0.5 text-[9px] italic text-slate-500">{products.slice(0, 4).map((product, index) => <li key={`${factura.id}-summary-${index}`}>↳ {product.descripcion ?? "Concepto"} · {product.subtotal == null ? "" : formatearMonto(product.subtotal)}</li>)}</ul>}
-                              {(preview?.productos.length ?? 0) > 0 && <ul className="mt-1 space-y-0.5 text-[9px] italic text-slate-500">{preview?.productos.slice(0, 4).map((product, index) => <li key={`${factura.id}-xml-product-${index}`}>↳ {product.descripcion}{product.tarifa === null ? "" : ` (${product.tarifa}%)`} · Base {product.base == null ? "—" : formatearMonto(product.base)} · IVA {product.iva == null ? "—" : formatearMonto(product.iva)}</li>)}</ul>}
-                              {taxes.length > 0 && <div className="mt-1 flex flex-wrap gap-1">{taxes.map((tax, index) => <span key={`${factura.id}-rate-${tax.tarifa}-${index}`} className="rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-bold text-slate-600">{tax.codigo && tax.codigo !== "2" ? `Impuesto ${tax.codigo}` : "IVA"} {tax.tarifa}% · Base {formatearMonto(tax.base_imponible)} · Valor {formatearMonto(tax.valor)}</span>)}</div>}
-                              {preview?.retenciones.map((tax, index) => <span key={`${factura.id}-retencion-${tax.codigoRetencion ?? "sin-codigo"}-${index}`} className="mr-1 mt-1 inline-block rounded bg-amber-50 px-1.5 py-0.5 text-[9px] font-bold text-amber-800">Retención {tax.codigo === "1" ? "Renta" : tax.codigo === "2" ? "IVA" : tax.codigoRetencion ?? ""} · Base {tax.base == null ? "—" : formatearMonto(tax.base)} · {tax.porcentaje == null ? "" : `${tax.porcentaje}% · `}Valor {formatearMonto(tax.valor)}</span>)}
+                              {products.length > 0 && <ul className="mt-1 space-y-0.5 break-words text-[9px] italic text-slate-500 [overflow-wrap:anywhere]">{products.slice(0, 4).map((product, index) => <li key={`${factura.id}-summary-${index}`}>↳ {product.descripcion ?? "Concepto"} · {product.subtotal == null ? "" : formatearMonto(product.subtotal)}</li>)}</ul>}
+                              {(preview?.productos.length ?? 0) > 0 && <ul className="mt-1 space-y-0.5 break-words text-[9px] italic text-slate-500 [overflow-wrap:anywhere]">{preview?.productos.slice(0, 4).map((product, index) => <li key={`${factura.id}-xml-product-${index}`}>↳ {product.descripcion}{product.tarifa === null ? "" : ` (${product.tarifa}%)`} · Base {product.base == null ? "—" : formatearMonto(product.base)} · IVA {product.iva == null ? "—" : formatearMonto(product.iva)}</li>)}</ul>}
+                              {taxes.length > 0 && <div className="mt-1 flex flex-wrap gap-1">{taxes.map((tax, index) => <span key={`${factura.id}-rate-${tax.tarifa}-${index}`} className="max-w-full break-words rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-bold text-slate-600">{tax.codigo && tax.codigo !== "2" ? `Impuesto ${tax.codigo}` : "IVA"} {tax.tarifa}% · Base {formatearMonto(tax.base_imponible)} · Valor {formatearMonto(tax.valor)}</span>)}</div>}
+                              {preview?.retenciones.map((tax, index) => <span key={`${factura.id}-retencion-${tax.codigoRetencion ?? "sin-codigo"}-${index}`} className="mr-1 mt-1 inline-block max-w-full break-words rounded bg-amber-50 px-1.5 py-0.5 text-[9px] font-bold text-amber-800">Retención {tax.codigo === "1" ? "Renta" : tax.codigo === "2" ? "IVA" : tax.codigoRetencion ?? ""} · Base {tax.base == null ? "—" : formatearMonto(tax.base)} · {tax.porcentaje == null ? "" : `${tax.porcentaje}% · `}Valor {formatearMonto(tax.valor)}</span>)}
                               {factura.estado_analisis === "ANALIZADO" && <details className="mt-1">
                                 <summary className="cursor-pointer text-[9px] font-bold text-blue-700">Ver análisis y comprobante completo</summary>
                                 <div className="mt-2 space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-2">
@@ -1821,10 +2676,11 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                             <td className="whitespace-nowrap px-2 py-2 text-right font-mono font-bold">{totalNeto == null ? "—" : formatearMonto(totalNeto)}</td>
                           </tr>;
                         })}
-                        {tableBorradores.map((borrador) => {
+                        {group.drafts.map((borrador) => {
                           const accessKey = borrador.claveAcceso;
                           const canAnalyze = Boolean(accessKey && borrador.xmlRecibido && !borrador.motivoFallo);
                           const preview = analizarXmlTemporal(borrador.xmlString, accessKey);
+                          const dateTime = separarFechaHora(borrador.fecha);
                           return <tr key={`temporary-${borrador.id}`} className="transition hover:bg-slate-50">
                             <td className="px-2 py-2 text-center">
                               {canAnalyze ? (
@@ -1833,13 +2689,16 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                                 <span className="rounded bg-slate-200 px-2 py-1 text-[9px] font-bold text-slate-600">—</span>
                               )}
                             </td>
-                            <td className="whitespace-nowrap px-2 py-2 font-mono text-slate-600">{borrador.fecha ?? "—"}</td>
+                            <td className="px-2 py-2 font-mono text-slate-600">
+                              <span className="block whitespace-nowrap">{dateTime.fecha}</span>
+                              {dateTime.hora && <span className="mt-0.5 block whitespace-nowrap text-[9px] text-slate-400">{dateTime.hora}</span>}
+                            </td>
                             <td className="whitespace-nowrap px-2 py-2 font-mono text-slate-700">{accessKey?.slice(24, 39) ?? "—"}</td>
-                            <td className="px-2 py-2"><span className={`whitespace-nowrap rounded px-1.5 py-1 text-[9px] font-bold uppercase ${claseTipoComprobante(preview?.tipoComprobante ?? null, accessKey)}`}>{etiquetaTipoComprobante(preview?.tipoComprobante ?? null, accessKey)}</span></td>
-                            <td className="px-2 py-2"><span className="font-bold text-slate-800">{borrador.razonSocial ?? "Emisor no identificado"}</span><span className="block text-[10px] text-slate-500">{borrador.ruc ?? "RUC no disponible"}</span>
-                              {preview?.productos.length ? <ul className="mt-1 space-y-0.5 text-[9px] italic text-slate-500">{preview.productos.slice(0, 4).map((product, index) => <li key={`${borrador.id}-product-${index}`}>↳ {product.descripcion}{product.tarifa === null ? "" : ` (IVA ${product.tarifa}%)`} · Base {product.base == null ? "—" : formatearMonto(product.base)} · IVA {product.iva == null ? "—" : formatearMonto(product.iva)}</li>)}</ul> : <span className="mt-1 block text-[9px] text-slate-500">{borrador.motivoFallo ?? (preview ? "Sin detalle de productos" : canAnalyze ? "No se pudo precargar el XML; el análisis validará su contenido" : "XML no disponible")}</span>}
-                              {preview?.impuestos.map((tax, index) => <span key={`${borrador.id}-tax-${tax.codigo ?? "?"}-${tax.tarifa}-${index}`} className="mr-1 mt-1 inline-block rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-bold text-slate-600">{tax.codigo && tax.codigo !== "2" ? `Impuesto ${tax.codigo}` : "IVA"} {tax.tarifa}% · Base {formatearMonto(tax.base)} · Valor {formatearMonto(tax.valor)}</span>)}
-                              {preview?.retenciones.map((tax, index) => <span key={`${borrador.id}-retencion-${tax.codigoRetencion ?? "sin-codigo"}-${index}`} className="mr-1 mt-1 inline-block rounded bg-amber-50 px-1.5 py-0.5 text-[9px] font-bold text-amber-800">Retención {tax.codigo === "1" ? "Renta" : tax.codigo === "2" ? "IVA" : tax.codigoRetencion ?? ""} · Base {tax.base == null ? "—" : formatearMonto(tax.base)} · {tax.porcentaje == null ? "" : `${tax.porcentaje}% · `}Valor {formatearMonto(tax.valor)}</span>)}
+                            <td className="max-w-0 px-2 py-2 text-center"><span className={`inline-block max-w-full break-words rounded px-1 py-1 text-[8px] font-bold uppercase leading-tight ${claseTipoComprobante(preview?.tipoComprobante ?? null, accessKey)}`}>{etiquetaTipoComprobante(preview?.tipoComprobante ?? null, accessKey)}</span></td>
+                            <td className="min-w-0 px-2 py-2"><span className="block break-words font-bold text-slate-800 [overflow-wrap:anywhere]">{borrador.razonSocial ?? "Emisor no identificado"}</span><span className="block text-[10px] text-slate-500">{borrador.ruc ?? "RUC no disponible"}</span>
+                              {preview?.productos.length ? <ul className="mt-1 space-y-0.5 break-words text-[9px] italic text-slate-500 [overflow-wrap:anywhere]">{preview.productos.slice(0, 4).map((product, index) => <li key={`${borrador.id}-product-${index}`}>↳ {product.descripcion}{product.tarifa === null ? "" : ` (IVA ${product.tarifa}%)`} · Base {product.base == null ? "—" : formatearMonto(product.base)} · IVA {product.iva == null ? "—" : formatearMonto(product.iva)}</li>)}</ul> : <span className="mt-1 block break-words text-[9px] text-slate-500 [overflow-wrap:anywhere]">{borrador.motivoFallo ?? (preview ? "Sin detalle de productos" : canAnalyze ? "No se pudo precargar el XML; el análisis validará su contenido" : "XML no disponible")}</span>}
+                              {preview?.impuestos.map((tax, index) => <span key={`${borrador.id}-tax-${tax.codigo ?? "?"}-${tax.tarifa}-${index}`} className="mr-1 mt-1 inline-block max-w-full break-words rounded bg-slate-100 px-1.5 py-0.5 text-[9px] font-bold text-slate-600">{tax.codigo && tax.codigo !== "2" ? `Impuesto ${tax.codigo}` : "IVA"} {tax.tarifa}% · Base {formatearMonto(tax.base)} · Valor {formatearMonto(tax.valor)}</span>)}
+                              {preview?.retenciones.map((tax, index) => <span key={`${borrador.id}-retencion-${tax.codigoRetencion ?? "sin-codigo"}-${index}`} className="mr-1 mt-1 inline-block max-w-full break-words rounded bg-amber-50 px-1.5 py-0.5 text-[9px] font-bold text-amber-800">Retención {tax.codigo === "1" ? "Renta" : tax.codigo === "2" ? "IVA" : tax.codigoRetencion ?? ""} · Base {tax.base == null ? "—" : formatearMonto(tax.base)} · {tax.porcentaje == null ? "" : `${tax.porcentaje}% · `}Valor {formatearMonto(tax.valor)}</span>)}
                             </td>
                             <td className="whitespace-nowrap px-2 py-2 text-right font-mono">{preview?.base == null ? "—" : formatearMonto(preview.base)}</td>
                             <td className="whitespace-nowrap px-2 py-2 text-right font-mono text-purple-700">{preview?.iva == null ? "—" : formatearMonto(preview.iva)}</td>
@@ -1847,9 +2706,10 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                             <td className="whitespace-nowrap px-2 py-2 text-right font-mono font-bold">{preview?.totalNeto == null ? "—" : formatearMonto(preview.totalNeto)}</td>
                           </tr>;
                         })}
+                        </Fragment>)}
                       </tbody>
                     </table>
-                    {tableFacturas.length + tableBorradores.length === 0 && <p className="p-8 text-center text-xs text-slate-500">{normalizedInvoiceSearch ? "No se encontraron comprobantes con ese número." : "Todavía no hay documentos extraídos. Descarga comprobantes desde la extensión para revisarlos aquí."}</p>}
+                    {!cargandoResumenesCompras && invoiceMonthGroups.length === 0 && <p className="p-8 text-center text-xs text-slate-500">{normalizedInvoiceSearch ? "No se encontraron comprobantes con ese número." : viewingClient ? "Todavía no hay resúmenes de compras guardados para este cliente." : "Todavía no hay documentos extraídos. Descarga comprobantes desde la extensión para revisarlos aquí."}</p>}
                   </div>
               </section>
               )}
@@ -1879,10 +2739,10 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                           <input
                             required
                             autoComplete="off"
-                            value={sriUsername}
-                            onChange={(e) => setSriUsername(e.target.value)}
-                            className="w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-white outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
-                            placeholder="Ej: 1315121903"
+                            value={activeContributorRuc ?? ""}
+                            readOnly
+                            className="w-full cursor-not-allowed rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs text-slate-300 outline-none"
+                            placeholder="Selecciona un contribuyente"
                           />
                         </div>
 
@@ -1909,12 +2769,15 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
 
                         <button
                           type="submit"
-                          disabled={sriLoading || !activeContributorId}
-                          className="w-full rounded-lg bg-blue-600 py-2.5 text-xs font-bold text-white shadow-lg shadow-blue-600/30 transition hover:bg-blue-700 disabled:opacity-50"
+                          className="w-full rounded-lg bg-blue-600 py-2.5 text-xs font-bold text-white shadow-lg shadow-blue-600/30 transition hover:bg-blue-700"
                         >
                           {sriLoading ? "Cargando..." : "Acceder al Facturador y Cargar Ventas"}
                         </button>
-                        {!activeContributorId && <p className="text-center text-xs text-slate-400">Selecciona primero el contribuyente</p>}
+                        {!activeContributorRuc && (
+                          <p className="text-center text-xs text-slate-400">
+                            Selecciona un contribuyente para completar automáticamente su RUC.
+                          </p>
+                        )}
                       </form>
                     </div>
                     </div>
@@ -1935,6 +2798,11 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                            Cerrar Sesión
                         </button>
                       </div>
+                      {sriResult.persistence_error && (
+                        <p role="status" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+                          {sriResult.persistence_error}
+                        </p>
+                      )}
 
                       <div className="rounded-xl border border-slate-200 bg-white p-4">
                         <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
@@ -1996,7 +2864,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                               <div className="flex items-center gap-2 px-2">
                                 <input
                                   type="checkbox"
-                                  checked={Object.keys(sriResult.monthly_totals).length > 0 && Object.keys(sriResult.monthly_totals).every((month) => selectedMonths.includes(month))}
+                                  checked={analysisMonthKeys.length > 0 && analysisMonthKeys.every((month) => selectedMonths.includes(month))}
                                   onChange={toggleAllMonths}
                                   className="size-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                                 />
@@ -2130,6 +2998,7 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
         {activeView === "clientes" && <section className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3"><div><h1 className="text-xl font-black text-slate-800">Gestión de Clientes & Contabilidad</h1><p className="mt-1 text-xs text-slate-500">Vencimientos según el noveno dígito del RUC/cédula y el tipo de declaración. Verifica excepciones y feriados con el SRI.</p></div><button onClick={() => { setSelectedContributorId(""); setClientRuc(""); setClientName(""); setClientEmail(""); setClientPhone("+593 "); setDeclarationType("mensual"); setClientNotes(""); setClientError(""); setClientStatusError(""); setShowClientForm(true); }} className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700">＋ Agregar cliente</button></div>
           {clientStatusError && <p role="alert" className="mb-3 rounded-lg bg-red-50 p-3 text-xs text-red-700">{clientStatusError}</p>}
+          {clientActionError && <p role="alert" className="mb-3 rounded-lg bg-red-50 p-3 text-xs text-red-700">{clientActionError}</p>}
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm">
             <table className="w-full min-w-[900px] text-left text-xs">
               <thead className="bg-slate-900 text-xs uppercase tracking-wider text-white"><tr><th className="p-3">Cliente / Razón Social</th><th className="p-3">RUC</th><th className="p-3">Contacto</th><th className="p-3 text-center">Tipo declaración</th><th className="p-3">Alerta vencimiento</th><th className="p-3 text-center">Estado declaración</th><th className="p-3 text-center">Acciones</th></tr></thead>
@@ -2178,15 +3047,21 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
                   <td className="p-3 text-center">
                     <button
                       type="button"
-                      onClick={() => void marcarDeclaracion(cliente)}
-                      disabled={declared || !due || savingDeclarationClientId === cliente.id}
-                      title={declared ? "La declaración del periodo está marcada como declarada" : "Marcar esta declaración como declarada"}
+                      onClick={() => solicitarCambioEstadoDeclaracion(cliente, declared ? "declarado" : "pendiente")}
+                      disabled={!due || savingDeclarationClientId === cliente.id}
+                      title={declared ? "Cambiar la declaración a pendiente" : "Cambiar la declaración a declarada"}
                       className={`rounded px-2 py-1 text-xs font-bold disabled:cursor-default ${stateTone} disabled:opacity-100`}
                     >
                       {savingDeclarationClientId === cliente.id ? "Guardando…" : stateLabel}
                     </button>
                   </td>
-                  <td className="p-3"><div className="flex justify-center gap-2"><button onClick={() => editarCliente(cliente)} className="rounded bg-blue-50 px-2 py-1 font-bold text-blue-700 hover:bg-blue-100">Editar</button><button onClick={() => notificarCliente(cliente, "email")} disabled={!cliente.correo} title={cliente.correo ? "Preparar correo de recordatorio" : "Registra un correo para habilitar esta acción"} className="rounded bg-slate-100 px-2 py-1 font-bold text-slate-600 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-40">Email</button><button onClick={() => notificarCliente(cliente, "whatsapp")} disabled={!cliente.telefono} title={cliente.telefono ? "Abrir WhatsApp con recordatorio" : "Registra un teléfono para habilitar esta acción"} className="rounded bg-emerald-50 px-2 py-1 font-bold text-emerald-700 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-40">WhatsApp</button></div></td>
+                  <td className="p-3"><div className="flex justify-center gap-2">
+                    <button type="button" onClick={() => verClienteEnDashboard(cliente)} className="rounded bg-indigo-50 px-2 py-1 font-bold text-indigo-700 hover:bg-indigo-100">Ver en dashboard</button>
+                    <button type="button" onClick={() => editarCliente(cliente)} className="rounded bg-blue-50 px-2 py-1 font-bold text-blue-700 hover:bg-blue-100">Editar</button>
+                    <button type="button" onClick={() => notificarCliente(cliente, "email")} disabled={!cliente.correo} title={cliente.correo ? "Preparar correo en Gmail" : "Registra un correo para habilitar esta acción"} className="rounded bg-slate-100 px-2 py-1 font-bold text-slate-600 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-40">Email</button>
+                    <button type="button" onClick={() => notificarCliente(cliente, "whatsapp")} disabled={!cliente.telefono} title={cliente.telefono ? "Abrir WhatsApp con recordatorio" : "Registra un teléfono para habilitar esta acción"} className="rounded bg-emerald-50 px-2 py-1 font-bold text-emerald-700 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-40">WhatsApp</button>
+                    <button type="button" onClick={() => { setClientActionError(""); setClienteParaArchivar(cliente); }} title="Archiva al cliente y conserva su historial contable" className="rounded bg-rose-50 px-2 py-1 font-bold text-rose-700 hover:bg-rose-100">Eliminar</button>
+                  </div></td>
                 </tr>;
               })}</tbody>
             </table>
@@ -2215,6 +3090,173 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
             <p><strong>WhatsApp Soporte:</strong> +593 99 999 9999</p>
           </div>
         </section>}
+
+        {avisoComprobantesNuevos && <div
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/60 p-4"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !reiniciandoContabilidad) {
+              setAvisoComprobantesNuevos(null);
+              setErrorReinicioContabilidad("");
+            }
+          }}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="nuevos-comprobantes-titulo"
+            className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-2xl"
+          >
+            <h2 id="nuevos-comprobantes-titulo" className="text-lg font-black text-slate-900">
+              Nuevos comprobantes detectados
+            </h2>
+            <p className="mt-3 text-sm text-slate-600">
+              Se recibieron {avisoComprobantesNuevos.clavesAcceso.length} comprobantes de{" "}
+              <strong>{avisoComprobantesNuevos.contribuyenteNombre ?? "contribuyente sin nombre disponible"}</strong>
+              {avisoComprobantesNuevos.contribuyenteRuc && <> · RUC <span className="font-mono">{avisoComprobantesNuevos.contribuyenteRuc}</span></>}.
+              {avisoComprobantesNuevos.cliente && <> Ficha vinculada: <strong>{avisoComprobantesNuevos.cliente.razon_social}</strong>.</>}
+            </p>
+            <p className="mt-2 text-xs text-slate-500">
+              No se agregarán al historial hasta que los revises y confirmes. Puedes seleccionarlos para resumirlos, ignorarlos o iniciar una contabilidad nueva para la ficha vinculada.
+            </p>
+            {!avisoComprobantesNuevos.cliente && avisoComprobantesNuevos.contribuyenteRuc && <p className="mt-3 rounded-lg bg-slate-50 p-3 text-xs text-slate-600">Este RUC aún no tiene una ficha guardada. Puedes crearla para conservar sus resúmenes mensuales.</p>}
+            {errorReinicioContabilidad && <p role="alert" className="mt-3 rounded-lg bg-red-50 p-3 text-xs text-red-700">{errorReinicioContabilidad}</p>}
+            <div className="mt-6 flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                disabled={reiniciandoContabilidad}
+                onClick={() => {
+                  setAvisoComprobantesNuevos(null);
+                  setErrorReinicioContabilidad("");
+                }}
+                className="rounded-lg bg-slate-100 px-4 py-2 text-sm font-bold text-slate-700 hover:bg-slate-200 disabled:opacity-50"
+              >
+                Ignorar por ahora
+              </button>
+              <button
+                type="button"
+                disabled={reiniciandoContabilidad}
+                onClick={analizarNuevosComprobantes}
+                className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-bold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                Revisar comprobantes
+              </button>
+              {!avisoComprobantesNuevos.cliente && avisoComprobantesNuevos.contribuyenteRuc && <button
+                type="button"
+                disabled={reiniciandoContabilidad}
+                onClick={crearFichaDesdeAviso}
+                className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                Crear ficha de este RUC
+              </button>}
+              {avisoComprobantesNuevos.cliente && <button
+                type="button"
+                disabled={reiniciandoContabilidad}
+                onClick={() => void iniciarNuevaContabilidad()}
+                className="rounded-lg bg-rose-600 px-4 py-2 text-sm font-bold text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                {reiniciandoContabilidad ? "Iniciando…" : "Iniciar nueva contabilidad"}
+              </button>}
+            </div>
+          </section>
+        </div>}
+
+        {cambioEstadoDeclaracion && <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/60 p-4"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !savingDeclarationClientId) {
+              setCambioEstadoDeclaracion(null);
+              setClientStatusError("");
+            }
+          }}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="confirmar-estado-declaracion"
+            className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-2xl"
+          >
+            <h2 id="confirmar-estado-declaracion" className="text-lg font-black text-slate-900">
+              Confirmar cambio de estado
+            </h2>
+            <p className="mt-3 text-sm text-slate-600">
+              ¿Confirmas cambiar la declaración de <strong>{cambioEstadoDeclaracion.cliente.razon_social}</strong> de{" "}
+              <strong>{cambioEstadoDeclaracion.estadoActual === "declarado" ? "declarado" : "pendiente"}</strong> a{" "}
+              <strong>{cambioEstadoDeclaracion.estadoActual === "declarado" ? "pendiente" : "declarado"}</strong>?
+            </p>
+            {clientStatusError && <p role="alert" className="mt-4 rounded-lg bg-red-50 p-3 text-xs text-red-700">{clientStatusError}</p>}
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={Boolean(savingDeclarationClientId)}
+                onClick={() => {
+                  setCambioEstadoDeclaracion(null);
+                  setClientStatusError("");
+                }}
+                className="rounded-lg bg-slate-100 px-4 py-2 text-sm font-bold text-slate-700 hover:bg-slate-200 disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(savingDeclarationClientId)}
+                onClick={() => void confirmarCambioEstadoDeclaracion()}
+                className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-bold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                {savingDeclarationClientId ? "Guardando…" : "Sí, cambiar estado"}
+              </button>
+            </div>
+          </section>
+        </div>}
+
+        {clienteParaArchivar && <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 p-4"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !archivandoClienteId) {
+              setClienteParaArchivar(null);
+              setClientActionError("");
+            }
+          }}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="confirmar-archivado-cliente"
+            className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-2xl"
+          >
+            <h2 id="confirmar-archivado-cliente" className="text-lg font-black text-slate-900">
+              Eliminar cliente
+            </h2>
+            <p className="mt-3 text-sm text-slate-600">
+              ¿Deseas quitar a <strong>{clienteParaArchivar.razon_social}</strong> de la lista activa?
+              Sus compras, ventas y declaraciones permanecerán guardadas en el historial.
+            </p>
+            <p className="mt-2 text-xs text-slate-500">
+              Este cliente se archiva, no se borra definitivamente. Puedes reactivarlo guardándolo de nuevo con el mismo RUC.
+            </p>
+            {clientActionError && <p role="alert" className="mt-4 rounded-lg bg-red-50 p-3 text-xs text-red-700">{clientActionError}</p>}
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={Boolean(archivandoClienteId)}
+                onClick={() => {
+                  setClienteParaArchivar(null);
+                  setClientActionError("");
+                }}
+                className="rounded-lg bg-slate-100 px-4 py-2 text-sm font-bold text-slate-700 hover:bg-slate-200 disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(archivandoClienteId)}
+                onClick={() => void confirmarArchivadoCliente()}
+                className="rounded-lg bg-rose-600 px-4 py-2 text-sm font-bold text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                {archivandoClienteId ? "Archivando…" : "Sí, eliminar"}
+              </button>
+            </div>
+          </section>
+        </div>}
 
         {showClientForm && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowClientForm(false); }}>
           <form onSubmit={submitClient} className="max-h-[90vh] w-full max-w-lg space-y-4 overflow-y-auto rounded-2xl bg-white p-6 shadow-2xl">

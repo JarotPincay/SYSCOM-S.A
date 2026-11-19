@@ -22,13 +22,19 @@ Call `POST /api/sri/invoices/search` with `Authorization: Bearer <Supabase acces
 {
   "username": "SRI username",
   "password": "SRI password",
-  "contribuyente_id": "UUID of the caller-owned contributor in Supabase",
-  "cliente_id": "optional UUID of a caller-owned client linked to that contributor",
+  "contribuyente_id": "optional UUID of the caller-owned contributor in Supabase",
+  "cliente_id": "optional UUID of a caller-owned client record",
   "period": "month",
   "year": 2026,
   "month": 9
 }
 ```
+
+`contribuyente_id` and `cliente_id` may both be omitted when the selected RUC
+belongs to a draft owned by the caller. The API verifies that draft using the
+caller's Supabase token before consulting the SRI. When a client or contributor
+ID is provided, the API also verifies ownership and that its stored RUC matches
+`username`.
 
 To test Railway's outbound connection to the public SRI login page without
 submitting credentials or creating a consultation, call

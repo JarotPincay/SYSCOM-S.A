@@ -119,6 +119,7 @@ Deno.serve(async (req) => {
         .filter((ruc) => /^\d{13}$/.test(ruc))
     )]
     const contribuyentesPorRuc = new Map<string, string>()
+    const clientesPorRuc = new Map<string, string>()
     for (const ruc of rucs) {
       const item = itemsSeleccionados.find((candidate) => String(candidate.contribuyenteRuc ?? '').trim() === ruc)
       const oficial = item?.datosContribuyente ?? {}
@@ -147,12 +148,23 @@ Deno.serve(async (req) => {
         .single()
       if (errorContribuyente) throw errorContribuyente
       contribuyentesPorRuc.set(ruc, contribuyente.id)
+
+      const { data: cliente, error: errorCliente } = await admin
+        .from('clientes')
+        .select('id')
+        .eq('usuario_id', usuario.id)
+        .eq('activo', true)
+        .eq('ruc', ruc)
+        .maybeSingle()
+      if (errorCliente) throw errorCliente
+      if (cliente) clientesPorRuc.set(ruc, cliente.id)
     }
 
     const registros = itemsSeleccionados.map((item) => ({
       usuario_id: usuario.id,
       nombre_guardado: String(nombre).trim(),
       clave_acceso: item.claveAcceso,
+      cliente_id: clientesPorRuc.get(String(item.contribuyenteRuc ?? '').trim()) ?? null,
       cliente_identificacion: String(item.clienteIdentificacion ?? '').trim(),
       contribuyente_ruc: String(item.contribuyenteRuc ?? '').trim(),
       contribuyente_id: contribuyentesPorRuc.get(String(item.contribuyenteRuc ?? '').trim())

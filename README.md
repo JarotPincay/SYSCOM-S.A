@@ -58,6 +58,20 @@ La migración `20261110120000_clientes_tipo_declaracion.sql` agrega el tipo de
 declaración mensual, semestral o anual a la gestión de clientes y es necesaria
 para guardar clientes desde el formulario actualizado.
 
+La migración `20261110150000_clientes_historial_contable.sql` vincula compras y
+consultas del Facturador al cliente, conserva los totales mensuales de ventas y
+archiva los clientes sin borrar su historial. Es necesaria para estas funciones
+de gestión contable. El Facturador almacena resúmenes por periodo; no guarda
+cada factura de venta individual.
+
+La migración `20261110160000_reiniciar_contabilidad_cliente.sql` agrega una
+operación autenticada y transaccional para iniciar una contabilidad nueva:
+elimina las compras y ventas históricas de ese cliente, sin borrar su ficha ni
+sus declaraciones. La migración `20261115140000_resumenes_compras_cliente.sql`
+agrega resúmenes mensuales de compras y actualiza esa operación para que también
+los elimine al iniciar una contabilidad nueva. Aplícala antes de usar estas
+funciones desde el dashboard.
+
 La migración `20260928000000_temporales_sri_siete_dias.sql` configura la
 limpieza horaria de comprobantes temporales con más de 7 días. Los comprobantes
 seleccionados para seguimiento no se eliminan con esa limpieza.
@@ -146,6 +160,16 @@ supabase functions deploy guardar-definitivo
 
 El análisis requiere que `python-worker/worker.py` esté desplegado y ejecutándose
 contra el mismo proyecto Supabase.
+
+Al guardar una ficha de cliente desde el dashboard, los comprobantes recientes
+de ese RUC con XML y fecha válidos se agrupan y guardan como resúmenes mensuales
+en `resumenes_compras_cliente`. En la misma transacción, esos comprobantes se
+retiran del borrador temporal; no se guardan facturas individuales en
+`facturas_sri`. Los comprobantes sin XML o fecha válida quedan fuera del resumen.
+Para comprobantes nuevos de un cliente existente, selecciónalos y usa
+**Guardar resumen**. Este flujo requiere aplicar la migración
+`20261115140000_resumenes_compras_cliente.sql` y desplegar el frontend actualizado.
+Las facturas individuales que ya estaban archivadas se conservan.
 
 ## Prueba de extremo a extremo
 

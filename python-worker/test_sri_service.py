@@ -409,10 +409,10 @@ class RequestValidationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ConsultationPersistenceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_consultation_persists_only_totals_without_invoice_records_or_sri_secrets(self):
+    async def test_consultation_persists_totals_without_invoice_records_or_sri_secrets(self):
         user_id = "00000000-0000-0000-0000-000000000011"
-        contributor_id = "00000000-0000-0000-0000-000000000012"
         consultation_id = "00000000-0000-0000-0000-000000000013"
+        contributor_ruc = "1790000000001"
         bodies: list[tuple[str, str, object]] = []
         updates: list[tuple[str, object]] = []
 
@@ -429,8 +429,6 @@ class ConsultationPersistenceTests(unittest.IsolatedAsyncioTestCase):
             async def request(self, method, url, *, params, json, headers):
                 resource = url.rsplit("/", 1)[-1]
                 bodies.append((method, resource, json))
-                if method == "GET" and resource == "contribuyentes":
-                    return httpx.Response(200, json=[{"id": contributor_id}])
                 if method == "POST" and resource == "consultas_facturador":
                     return httpx.Response(201, json=[{"id": consultation_id}])
                 if method == "PATCH" and resource == "consultas_facturador":
@@ -442,15 +440,14 @@ class ConsultationPersistenceTests(unittest.IsolatedAsyncioTestCase):
                 raise AssertionError(message)
 
         async def fake_browser_consultation(username, password, start, end):
-            self.assertEqual(username, "temporary-sri-user")
+            self.assertEqual(username, contributor_ruc)
             self.assertEqual(password, "temporary-sri-password")
             self.assertEqual((start, end), (date(2026, 9, 1), date(2026, 9, 26)))
             return 1, Decimal("12.50"), {"2026-09": Decimal("12.50")}
 
         request = ConsultationRequest(
-            username="temporary-sri-user",
+            username=contributor_ruc,
             password="temporary-sri-password",
-            contribuyente_id=contributor_id,
             period="month",
             year=2026,
             month=9,
@@ -487,18 +484,84 @@ class ConsultationPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.monthly_totals, {"2026-09": Decimal("12.50")})
         self.assertEqual(result.invoices, [])
         self.assertFalse(result.pagination_complete)
+        self.assertIsNone(result.persistence_error)
         consultation_insert = next(body for method, resource, body in bodies if method == "POST" and resource == "consultas_facturador")
         self.assertEqual(consultation_insert["estado"], "en_proceso")
+        self.assertIsNone(consultation_insert["cliente_id"])
+        self.assertIsNone(consultation_insert["contribuyente_id"])
         self.assertEqual(updates[-1][1]["estado"], "parcial")
         self.assertEqual(updates[-1][1]["comprobantes_count"], 1)
         self.assertEqual(updates[-1][1]["total_ventas"], "12.50")
+        self.assertEqual(updates[-1][1]["totales_mensuales"], {"2026-09": "12.50"})
         self.assertEqual(
             [resource for method, resource, _body in bodies if method == "POST"],
             ["consultas_facturador"],
         )
         self.assertNotIn("temporary-sri-password", repr(bodies))
-        self.assertNotIn("temporary-sri-user", repr(bodies))
 
+    async def test_sri_results_are_returned_when_supabase_persistence_fails(self):
+        user_id = "00000000-0000-0000-0000-000000000011"
+        request = ConsultationRequest(
+            username="1790000000001",
+            password="temporary-sri-password",
+            period="month",
+            year=2026,
+            month=9,
+        )
+
+        class FailingSupabaseClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                pass
+
+            async def request(self, method, url, **_kwargs):
+                if method == "POST" and url.endswith("/consultas_facturador"):
+                    return httpx.Response(403, json={"message": "RLS rejected the row"})
+                raise AssertionError(f"Unexpected Supabase call: {method} {url}")
+
+        async def fake_browser_consultation(username, password, start, end):
+            self.assertEqual(username, "1790000000001")
+            self.assertEqual(password, "temporary-sri-password")
+            return 1, Decimal("12.50"), {"2026-09": Decimal("12.50")}
+
+        credentials = HTTPAuthorizationCredentials(
+            scheme="Bearer",
+            credentials="temporary-supabase-token",
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "SUPABASE_URL": "https://example.supabase.co",
+                    "SUPABASE_ANON_KEY": "public-key",
+                },
+            ),
+            patch.object(service.httpx, "AsyncClient", FailingSupabaseClient),
+            patch.object(
+                service,
+                "consult_sri_sales_totals_with_browser",
+                fake_browser_consultation,
+            ),
+            patch.object(service, "ecuador_today", return_value=date(2026, 9, 27)),
+        ):
+            result = await service.search_invoices(
+                request,
+                credentials,
+                {"id": user_id},
+            )
+
+        self.assertIsNone(result.consulta_id)
+        self.assertEqual(result.sales_total, Decimal("12.50"))
+        self.assertEqual(result.monthly_totals, {"2026-09": Decimal("12.50")})
+        self.assertEqual(
+            result.persistence_error,
+            "La consulta al SRI se completó, pero no se pudo guardar el historial en Supabase.",
+        )
 
 class SRIClientTests(unittest.IsolatedAsyncioTestCase):
     def test_browser_query_aggregation_returns_only_period_totals(self):

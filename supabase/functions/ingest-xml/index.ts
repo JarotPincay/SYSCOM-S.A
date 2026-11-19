@@ -132,12 +132,59 @@ Deno.serve(async (req) => {
       recibidoEn: new Date().toISOString(),
     }))
 
-    // Upsert por clave de acceso en la bandeja temporal.
-    const clavesNuevas = new Set(itemsNuevos.map((n: any) => n.claveAcceso))
-    const itemsCombinados = [
-      ...itemsPrevios.filter((i: any) => !clavesNuevas.has(i.claveAcceso)),
-      ...itemsNuevos,
+    const itemsNuevosPorClave = new Map<string, any>()
+    const itemsNuevosSinClave: any[] = []
+    for (const item of itemsNuevos) {
+      if (typeof item.claveAcceso === 'string' && item.claveAcceso.length > 0) {
+        itemsNuevosPorClave.set(item.claveAcceso, item)
+      } else {
+        itemsNuevosSinClave.push(item)
+      }
+    }
+    const itemsNuevosUnicos = [...itemsNuevosPorClave.values(), ...itemsNuevosSinClave]
+
+    const clavesEntrada = [...new Set(
+      itemsNuevosUnicos
+        .map((item: any) => item.claveAcceso)
+        .filter((clave: unknown): clave is string => typeof clave === 'string' && clave.length > 0),
+    )]
+    let clavesYaGuardadas = new Set<string>()
+    if (clavesEntrada.length > 0) {
+      const { data: facturasGuardadas, error: errorFacturasGuardadas } = await admin
+        .from('facturas_sri')
+        .select('clave_acceso')
+        .eq('usuario_id', usuario.id)
+        .in('clave_acceso', clavesEntrada)
+      if (errorFacturasGuardadas) throw errorFacturasGuardadas
+      clavesYaGuardadas = new Set(
+        (facturasGuardadas ?? [])
+          .map((factura: any) => factura.clave_acceso)
+          .filter((clave: unknown): clave is string => typeof clave === 'string'),
+      )
+    }
+
+    // No volver a ofrecer comprobantes que ya están guardados permanentemente.
+    const itemsNuevosDisponibles = itemsNuevosUnicos.filter(
+      (item: any) => !item.claveAcceso || !clavesYaGuardadas.has(item.claveAcceso),
+    )
+    const clavesNuevas = new Set(itemsNuevosDisponibles.map((item: any) => item.claveAcceso))
+    const itemsCandidatos = [
+      ...itemsPrevios.filter((item: any) => (
+        !clavesNuevas.has(item.claveAcceso)
+        && (!item.claveAcceso || !clavesYaGuardadas.has(item.claveAcceso))
+      )),
+      ...itemsNuevosDisponibles,
     ]
+    const itemsCombinadosPorClave = new Map<string, any>()
+    const itemsCombinadosSinClave: any[] = []
+    for (const item of itemsCandidatos) {
+      if (typeof item.claveAcceso === 'string' && item.claveAcceso.length > 0) {
+        itemsCombinadosPorClave.set(item.claveAcceso, item)
+      } else {
+        itemsCombinadosSinClave.push(item)
+      }
+    }
+    const itemsCombinados = [...itemsCombinadosPorClave.values(), ...itemsCombinadosSinClave]
 
     const itemsPorCliente = new Map<string, { ruc: string; nombre: string | null; items: any[] }>()
     for (const item of itemsCombinados) {
