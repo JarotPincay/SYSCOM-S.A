@@ -151,6 +151,22 @@ type AvisoComprobantesNuevos = {
   contribuyenteRuc: string | null;
   contribuyenteNombre: string | null;
 };
+type UsuarioAdmin = {
+  id: string;
+  email: string;
+  nombre_completo: string | null;
+  es_superadmin: boolean;
+  created_at: string;
+  suscripcion: {
+    id: string;
+    estado: "activa" | "inactiva" | "vencida" | "suspendida_admin";
+    plan: string | null;
+    fecha_inicio: string | null;
+    fecha_fin: string | null;
+    dias_restantes: number | null;
+    expirada: boolean;
+  } | null;
+};
 type ComprobanteFacturador = {
   id: string;
   cliente_id: string | null;
@@ -514,6 +530,85 @@ async function supabaseRefreshSession(refreshToken: string | undefined): Promise
     throw new Error("Supabase devolvió una sesión renovada incompleta.");
   }
   return data as Session;
+}
+
+async function verificarEsSuperadmin(token: string, userId: string): Promise<boolean> {
+  try {
+    const response = await fetch(
+      `${supabaseUrl}/rest/v1/perfiles?id=eq.${encodeURIComponent(userId)}&select=es_superadmin`,
+      { headers: { apikey: supabaseAnonKey, Authorization: `Bearer ${token}` } }
+    );
+    if (!response.ok) return false;
+    const data = await response.json() as Array<{ es_superadmin: boolean }>;
+    return Boolean(data?.[0]?.es_superadmin);
+  } catch {
+    return false;
+  }
+}
+
+async function cargarUsuariosAdminApi(token: string): Promise<UsuarioAdmin[]> {
+  const response = await fetch(`${supabaseUrl}/functions/v1/admin-listar-usuarios`, {
+    headers: { apikey: supabaseAnonKey, Authorization: `Bearer ${token}` },
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.error || "No se pudo cargar la lista de usuarios.");
+  }
+  const data = await response.json() as { success: boolean; usuarios: UsuarioAdmin[] };
+  return data.usuarios ?? [];
+}
+
+async function crearUsuarioAdminApi(
+  token: string,
+  payload: {
+    email: string;
+    password: string;
+    nombre_completo: string;
+    plan: string;
+    dias_vigencia: number;
+    monto_pago?: number;
+  }
+) {
+  const response = await fetch(`${supabaseUrl}/functions/v1/admin-crear-usuario`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      apikey: supabaseAnonKey,
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.error || "Error al crear el usuario.");
+  }
+  return data;
+}
+
+async function extenderSuscripcionAdminApi(
+  token: string,
+  payload: {
+    usuario_id: string;
+    estado: string;
+    plan?: string;
+    fecha_inicio?: string;
+    fecha_fin: string;
+  }
+) {
+  const response = await fetch(`${supabaseUrl}/functions/v1/admin-actualizar-suscripcion`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      apikey: supabaseAnonKey,
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.error || "Error al actualizar la suscripción.");
+  }
+  return data;
 }
 
 async function cargarContribuyentes(token: string): Promise<Contribuyente[]> {
@@ -1292,7 +1387,7 @@ export default function Home() {
 }
 
 function Dashboard({ session, contribuyentes, facturas, borradores, clientes, seguimientos, onRefreshData, onLogout, onSessionUpdated, onClientSaved, onClientArchived, onSeguimientoSaved }: { session: Session; contribuyentes: Contribuyente[]; facturas: Factura[]; borradores: Borrador[]; clientes: Cliente[]; seguimientos: SeguimientoCliente[]; onRefreshData: (token: string) => Promise<void>; onLogout: () => void; onSessionUpdated: (session: Session) => void; onClientSaved: (cliente: Cliente) => void; onClientArchived: (clienteId: string) => void; onSeguimientoSaved: (seguimiento: SeguimientoCliente) => void }) {
-  const [activeView, setActiveView] = useState<"procesador" | "clientes" | "plantillas" | "soporte">("procesador");
+  const [activeView, setActiveView] = useState<"procesador" | "clientes" | "plantillas" | "soporte" | "admin">("procesador");
   const [documentMode, setDocumentMode] = useState<"purchases" | "issued">("purchases");
   const [messageTemplate, setMessageTemplate] = useState("Estimado(a) {nombre}, le saludamos de Sysconsa. Le recordamos que su declaración del SRI vence el {dia_limite}. Por favor envíenos sus comprobantes a tiempo.");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
@@ -1308,6 +1403,114 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
   const [avisoComprobantesNuevos, setAvisoComprobantesNuevos] = useState<AvisoComprobantesNuevos | null>(null);
   const [reiniciandoContabilidad, setReiniciandoContabilidad] = useState(false);
   const [errorReinicioContabilidad, setErrorReinicioContabilidad] = useState("");
+
+  // Estados de Administración / Superadmin
+  const [esSuperadmin, setEsSuperadmin] = useState(() => {
+    return session.user?.email?.toLowerCase() === "citic@syscon.com";
+  });
+  const [usuariosAdmin, setUsuariosAdmin] = useState<UsuarioAdmin[]>([]);
+  const [cargandoUsuariosAdmin, setCargandoUsuariosAdmin] = useState(false);
+  const [errorUsuariosAdmin, setErrorUsuariosAdmin] = useState("");
+  const [adminSuccessMsg, setAdminSuccessMsg] = useState("");
+  const [adminErrorMsg, setAdminErrorMsg] = useState("");
+  const [nuevoUserEmail, setNuevoUserEmail] = useState("");
+  const [nuevoUserPassword, setNuevoUserPassword] = useState("");
+  const [nuevoUserNombre, setNuevoUserNombre] = useState("");
+  const [nuevoUserPlan, setNuevoUserPlan] = useState("mensual");
+  const [nuevoUserDias, setNuevoUserDias] = useState(30);
+  const [nuevoUserMonto, setNuevoUserMonto] = useState("");
+  const [creandoUsuario, setCreandoUsuario] = useState(false);
+  const [extendiendoUsuarioId, setExtendiendoUsuarioId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancel = false;
+    if (session.user?.email?.toLowerCase() === "citic@syscon.com") {
+      setEsSuperadmin(true);
+      return;
+    }
+    const uid = session.user?.id;
+    if (uid) {
+      verificarEsSuperadmin(session.access_token, uid).then((isSuper) => {
+        if (!cancel && isSuper) setEsSuperadmin(true);
+      });
+    }
+    return () => { cancel = true; };
+  }, [session.access_token, session.user?.id, session.user?.email]);
+
+  const refrescarUsuariosAdmin = useCallback(async () => {
+    setCargandoUsuariosAdmin(true);
+    setErrorUsuariosAdmin("");
+    try {
+      const data = await cargarUsuariosAdminApi(session.access_token);
+      setUsuariosAdmin(data);
+    } catch (e) {
+      setErrorUsuariosAdmin(e instanceof Error ? e.message : "Error al cargar usuarios");
+    } finally {
+      setCargandoUsuariosAdmin(false);
+    }
+  }, [session.access_token]);
+
+  useEffect(() => {
+    if (activeView === "admin" && esSuperadmin) {
+      void refrescarUsuariosAdmin();
+    }
+  }, [activeView, esSuperadmin, refrescarUsuariosAdmin]);
+
+  async function handleCrearUsuarioAdmin(e: FormEvent) {
+    e.preventDefault();
+    setAdminErrorMsg("");
+    setAdminSuccessMsg("");
+    if (!nuevoUserEmail || !nuevoUserPassword) {
+      setAdminErrorMsg("Correo y contraseña son requeridos.");
+      return;
+    }
+    setCreandoUsuario(true);
+    try {
+      await crearUsuarioAdminApi(session.access_token, {
+        email: nuevoUserEmail.trim(),
+        password: nuevoUserPassword,
+        nombre_completo: nuevoUserNombre.trim(),
+        plan: nuevoUserPlan,
+        dias_vigencia: nuevoUserDias,
+        monto_pago: nuevoUserMonto ? Number(nuevoUserMonto) : undefined,
+      });
+      setAdminSuccessMsg(`Usuario ${nuevoUserEmail} creado exitosamente con vigencia activa (${nuevoUserDias} días).`);
+      setNuevoUserEmail("");
+      setNuevoUserPassword("");
+      setNuevoUserNombre("");
+      setNuevoUserMonto("");
+      await refrescarUsuariosAdmin();
+    } catch (err) {
+      setAdminErrorMsg(err instanceof Error ? err.message : "Error al crear usuario.");
+    } finally {
+      setCreandoUsuario(false);
+    }
+  }
+
+  async function handleExtenderVigenciaAdmin(usuario: UsuarioAdmin, diasAgregar: number) {
+    setAdminErrorMsg("");
+    setAdminSuccessMsg("");
+    setExtendiendoUsuarioId(usuario.id);
+    try {
+      const baseMs = (usuario.suscripcion?.fecha_fin && !usuario.suscripcion.expirada)
+        ? new Date(usuario.suscripcion.fecha_fin).getTime()
+        : Date.now();
+      const nuevaFechaFin = new Date(baseMs + diasAgregar * 24 * 60 * 60 * 1000).toISOString();
+
+      await extenderSuscripcionAdminApi(session.access_token, {
+        usuario_id: usuario.id,
+        estado: "activa",
+        plan: usuario.suscripcion?.plan ?? "personalizado",
+        fecha_fin: nuevaFechaFin,
+      });
+      setAdminSuccessMsg(`Suscripción de ${usuario.email} extendida por ${diasAgregar} días (hasta ${new Date(nuevaFechaFin).toLocaleDateString()}).`);
+      await refrescarUsuariosAdmin();
+    } catch (err) {
+      setAdminErrorMsg(err instanceof Error ? err.message : "Error al actualizar suscripción.");
+    } finally {
+      setExtendiendoUsuarioId(null);
+    }
+  }
 
   // Estados del Facturador SRI
   const [sriUsername, setSriUsername] = useState("");
@@ -2394,12 +2597,13 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
     slate: "text-slate-700",
   };
 
-  const navItems = [
-    ["procesador", "▦", "Procesador SRI"],
-    ["clientes", "♙", "Clientes / CRM"],
-    ["plantillas", "✉", "Plantillas"],
-    ["soporte", "◉", "Soporte"],
-  ] as const;
+  const navItems: ReadonlyArray<readonly ["procesador" | "clientes" | "plantillas" | "soporte" | "admin", string, string]> = [
+    ["procesador", "🧾", "Procesador SRI"],
+    ["clientes", "👥", "Clientes / CRM"],
+    ["plantillas", "📋", "Plantillas"],
+    ["soporte", "💬", "Soporte"],
+    ...(esSuperadmin ? ([["admin", "🛡️", "Usuarios & Pagos"]] as const) : []),
+  ];
 
   function renderNav(compact: boolean) {
     return navItems.map(([view, icon, label]) => (
@@ -2408,7 +2612,17 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
         type="button"
         title={compact ? label : undefined}
         onClick={() => { setActiveView(view); setSidebarMobileOpen(false); }}
-        className={`flex w-full items-center rounded-xl text-left text-sm font-semibold transition ${compact ? "justify-center px-2 py-3" : "gap-3 px-4 py-3"} ${activeView === view ? "bg-blue-600 text-white shadow-md shadow-blue-600/20" : "text-slate-400 hover:bg-slate-800 hover:text-white"}`}
+        className={`flex w-full items-center rounded-xl text-left text-sm font-semibold transition ${
+          compact ? "justify-center px-2 py-3" : "gap-3 px-4 py-3"
+        } ${
+          activeView === view
+            ? view === "admin"
+              ? "bg-purple-600 text-white shadow-md shadow-purple-600/30"
+              : "bg-blue-600 text-white shadow-md shadow-blue-600/20"
+            : view === "admin"
+              ? "text-purple-300 hover:bg-slate-800 hover:text-white"
+              : "text-slate-400 hover:bg-slate-800 hover:text-white"
+        }`}
       >
         <span className="w-5 shrink-0 text-center">{icon}</span>
         {!compact && label}
@@ -2451,10 +2665,31 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
               <span className="block text-sm leading-none">☰</span>
             </button>
             <div className="min-w-0 flex-1">
-              <p className="truncate text-xs font-bold text-slate-800">SYSCONSA</p>
+              <div className="flex items-center gap-2">
+                <p className="truncate text-xs font-bold text-slate-800">SYSCONSA</p>
+                {esSuperadmin && (
+                  <span className="rounded bg-purple-100 px-1.5 py-0.5 text-[9px] font-black tracking-wide text-purple-700">
+                    SUPERADMIN
+                  </span>
+                )}
+              </div>
               <p className="truncate text-[10px] text-slate-500">{session.user?.email}</p>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
+              {esSuperadmin && (
+                <button
+                  type="button"
+                  onClick={() => setActiveView("admin")}
+                  className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-bold transition sm:px-3 ${
+                    activeView === "admin"
+                      ? "bg-purple-700 text-white shadow-sm"
+                      : "border border-purple-300 bg-purple-50 text-purple-700 hover:bg-purple-100"
+                  }`}
+                >
+                  <span>🛡️</span>
+                  <span className="hidden sm:inline">Panel</span> Super Admin
+                </button>
+              )}
               {activeView === "procesador" && (
                 <>
                   <button type="button" disabled={!activeContributorRuc} onClick={abrirFichaClienteDelContribuyente} className="rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[10px] font-bold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50 sm:px-3">+ Cliente</button>
@@ -3090,6 +3325,267 @@ function Dashboard({ session, contribuyentes, facturas, borradores, clientes, se
             <p><strong>WhatsApp Soporte:</strong> +593 99 999 9999</p>
           </div>
         </section>}
+
+        {activeView === "admin" && esSuperadmin && (
+          <section className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+            <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="text-xl font-black text-slate-800">Panel de Administración · Licencias y Pagos</h1>
+                <p className="mt-1 text-xs text-slate-500">
+                  Crea nuevos usuarios, define tiempo de vigencia por paga y administra el estado de suscripciones activas.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void refrescarUsuariosAdmin()}
+                disabled={cargandoUsuariosAdmin}
+                className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 shadow-sm hover:bg-slate-50 disabled:opacity-50"
+              >
+                {cargandoUsuariosAdmin ? "Actualizando..." : "↻ Recargar lista"}
+              </button>
+            </div>
+
+            {adminSuccessMsg && (
+              <div role="status" className="mb-4 flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs font-medium text-emerald-900">
+                <span>✓ {adminSuccessMsg}</span>
+                <button type="button" onClick={() => setAdminSuccessMsg("")} className="font-bold text-emerald-700 hover:text-emerald-900">×</button>
+              </div>
+            )}
+
+            {adminErrorMsg && (
+              <div role="alert" className="mb-4 flex items-center justify-between rounded-xl border border-red-200 bg-red-50 p-4 text-xs font-medium text-red-900">
+                <span>⚠ {adminErrorMsg}</span>
+                <button type="button" onClick={() => setAdminErrorMsg("")} className="font-bold text-red-700 hover:text-red-900">×</button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+              <div className="xl:col-span-5">
+                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                  <h2 className="text-sm font-bold text-slate-900">Crear Usuario con Vigencia por Paga</h2>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Registra la cuenta con confirmación de correo automática y tiempo de acceso establecido.
+                  </p>
+
+                  <form onSubmit={handleCrearUsuarioAdmin} className="mt-4 space-y-4">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">Nombre Completo</label>
+                      <input
+                        type="text"
+                        value={nuevoUserNombre}
+                        onChange={(e) => setNuevoUserNombre(e.target.value)}
+                        placeholder="Ej. Ing. Carlos Mendoza"
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-800 placeholder-slate-400 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">Correo Electrónico *</label>
+                      <input
+                        type="email"
+                        required
+                        value={nuevoUserEmail}
+                        onChange={(e) => setNuevoUserEmail(e.target.value)}
+                        placeholder="cliente@empresa.com"
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-800 placeholder-slate-400 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">Contraseña Temporal *</label>
+                      <input
+                        type="text"
+                        required
+                        minLength={6}
+                        value={nuevoUserPassword}
+                        onChange={(e) => setNuevoUserPassword(e.target.value)}
+                        placeholder="Mínimo 6 caracteres"
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-800 placeholder-slate-400 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700">Plan / Duración</label>
+                        <select
+                          value={nuevoUserPlan}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setNuevoUserPlan(val);
+                            if (val === "prueba") setNuevoUserDias(7);
+                            else if (val === "mensual") setNuevoUserDias(30);
+                            else if (val === "trimestral") setNuevoUserDias(90);
+                            else if (val === "semestral") setNuevoUserDias(180);
+                            else if (val === "anual") setNuevoUserDias(365);
+                          }}
+                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                        >
+                          <option value="mensual">1 Mes (30 días)</option>
+                          <option value="trimestral">3 Meses (90 días)</option>
+                          <option value="semestral">6 Meses (180 días)</option>
+                          <option value="anual">1 Año (365 días)</option>
+                          <option value="prueba">Prueba (7 días)</option>
+                          <option value="personalizado">Personalizado</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700">Días de Vigencia *</label>
+                        <input
+                          type="number"
+                          required
+                          min={1}
+                          max={3650}
+                          value={nuevoUserDias}
+                          onChange={(e) => setNuevoUserDias(Math.max(1, parseInt(e.target.value) || 1))}
+                          className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-800 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">Monto / Referencia de Pago (Opcional)</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={nuevoUserMonto}
+                        onChange={(e) => setNuevoUserMonto(e.target.value)}
+                        placeholder="Ej. 25.00"
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-800 placeholder-slate-400 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={creandoUsuario}
+                      className="w-full rounded-lg bg-blue-600 px-4 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-blue-700 disabled:opacity-50"
+                    >
+                      {creandoUsuario ? "Creando usuario..." : "＋ Crear Usuario y Habilitar Acceso"}
+                    </button>
+                  </form>
+                </div>
+              </div>
+
+              <div className="xl:col-span-7">
+                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                    <div>
+                      <h2 className="text-sm font-bold text-slate-900">Usuarios Registrados y Suscripciones</h2>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        Total de usuarios: {usuariosAdmin.length}
+                      </p>
+                    </div>
+                  </div>
+
+                  {errorUsuariosAdmin && (
+                    <div className="mt-3 rounded-lg bg-red-50 p-3 text-xs text-red-700">
+                      {errorUsuariosAdmin}
+                    </div>
+                  )}
+
+                  {cargandoUsuariosAdmin && usuariosAdmin.length === 0 ? (
+                    <div className="py-12 text-center text-xs text-slate-500">
+                      Cargando usuarios...
+                    </div>
+                  ) : usuariosAdmin.length === 0 ? (
+                    <div className="py-12 text-center text-xs text-slate-500">
+                      No hay usuarios registrados aún.
+                    </div>
+                  ) : (
+                    <div className="mt-3 divide-y divide-slate-100 overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead>
+                          <tr className="border-b border-slate-100 text-[11px] font-bold text-slate-400">
+                            <th className="pb-2">Usuario</th>
+                            <th className="pb-2">Plan</th>
+                            <th className="pb-2">Vigencia</th>
+                            <th className="pb-2 text-right">Extender</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {usuariosAdmin.map((u) => {
+                            const subs = u.suscripcion;
+                            const isExpired = subs ? subs.expirada || (subs.dias_restantes !== null && subs.dias_restantes <= 0) : true;
+                            const dias = subs?.dias_restantes ?? 0;
+
+                            return (
+                              <tr key={u.id} className="hover:bg-slate-50/60">
+                                <td className="py-3 pr-2">
+                                  <div className="font-semibold text-slate-900">
+                                    {u.nombre_completo || "Sin nombre registrado"}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500">{u.email}</div>
+                                  {u.es_superadmin && (
+                                    <span className="mt-0.5 inline-block rounded bg-purple-100 px-1.5 py-0.5 text-[9px] font-bold text-purple-700">
+                                      SUPERADMIN
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-3 pr-2">
+                                  <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 capitalize">
+                                    {subs?.plan ?? "Sin plan"}
+                                  </span>
+                                  <div className="mt-1">
+                                    {subs?.estado === "activa" && !isExpired ? (
+                                      <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-600">
+                                        ● Activa
+                                      </span>
+                                    ) : (
+                                      <span className="inline-flex items-center gap-1 text-[10px] font-bold text-rose-600">
+                                        ● Vencida
+                                      </span>
+                                    )}
+                                  </div>
+                                </td>
+                                <td className="py-3 pr-2">
+                                  {subs?.fecha_fin ? (
+                                    <>
+                                      <div className={`font-bold ${isExpired ? "text-rose-600" : dias <= 5 ? "text-amber-600" : "text-emerald-700"}`}>
+                                        {isExpired ? "Vencida" : `${dias} día(s) restante(s)`}
+                                      </div>
+                                      <div className="text-[10px] text-slate-400">
+                                        Hasta {new Date(subs.fecha_fin).toLocaleDateString()}
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <span className="text-slate-400 italic">Sin fecha</span>
+                                  )}
+                                </td>
+                                <td className="py-3 text-right">
+                                  <div className="flex items-center justify-end gap-1">
+                                    <button
+                                      type="button"
+                                      disabled={extendiendoUsuarioId === u.id}
+                                      onClick={() => void handleExtenderVigenciaAdmin(u, 30)}
+                                      title="Extender 30 días adicionales"
+                                      className="rounded bg-blue-50 px-2 py-1 text-[10px] font-bold text-blue-700 hover:bg-blue-100 disabled:opacity-40"
+                                    >
+                                      +30d
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={extendiendoUsuarioId === u.id}
+                                      onClick={() => void handleExtenderVigenciaAdmin(u, 90)}
+                                      title="Extender 90 días adicionales"
+                                      className="rounded bg-blue-50 px-2 py-1 text-[10px] font-bold text-blue-700 hover:bg-blue-100 disabled:opacity-40"
+                                    >
+                                      +90d
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
 
         {avisoComprobantesNuevos && <div
           className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/60 p-4"
