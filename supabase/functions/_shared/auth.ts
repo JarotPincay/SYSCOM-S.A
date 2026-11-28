@@ -3,7 +3,12 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 export function crearClienteAdmin() {
   const url = Deno.env.get('SUPABASE_URL') ?? ''
   const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
-  return createClient(url, serviceKey)
+  return createClient(url, serviceKey, {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false,
+    },
+  })
 }
 
 type ClienteAdmin = ReturnType<typeof crearClienteAdmin>
@@ -58,4 +63,14 @@ export async function registrarLog(
     entidad_id: params.entidadId ?? null,
     detalle: params.detalle ?? null,
   })
+}
+
+export async function actualizarPasswordUsuario(
+  admin: ClienteAdmin,
+  usuarioId: string,
+  nuevaPassword: string
+): Promise<{ success: boolean; error?: string }> {
+  const { error } = await admin.auth.admin.updateUser(usuarioId, { password: nuevaPassword })
+  if (error) return { success: false, error: error.message }
+  return { success: true }
 }
