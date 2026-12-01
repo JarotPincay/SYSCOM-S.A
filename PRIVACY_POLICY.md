@@ -2,7 +2,7 @@
 
 **Última actualización:** 2025-11-24  
 **Versión:** 1.0  
-**Contacto:** privacy@sysconsa.com (o tu correo de soporte)
+**Contacto:** jarotm130@gmail.com (o tu correo de soporte)
 
 ---
 
