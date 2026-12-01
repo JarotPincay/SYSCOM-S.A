@@ -55,7 +55,7 @@ export async function registrarLog(
     detalle?: unknown
   }
 ) {
-  await admin.from('logs_actividad').insert({
+  const { error: logError } = await admin.from('logs_actividad').insert({
     usuario_id: params.usuarioId,
     rol_actor: params.rolActor,
     accion: params.accion,
@@ -63,6 +63,9 @@ export async function registrarLog(
     entidad_id: params.entidadId ?? null,
     detalle: params.detalle ?? null,
   })
+  if (logError) {
+    console.error('Error registrando log de actividad:', logError)
+  }
 }
 
 export async function actualizarPasswordUsuario(
@@ -70,7 +73,7 @@ export async function actualizarPasswordUsuario(
   usuarioId: string,
   nuevaPassword: string
 ): Promise<{ success: boolean; error?: string }> {
-  const { error } = await admin.auth.admin.updateUser(usuarioId, { password: nuevaPassword })
+  const { error } = await admin.auth.admin.updateUserById(usuarioId, { password: nuevaPassword })
   if (error) return { success: false, error: error.message }
   return { success: true }
 }

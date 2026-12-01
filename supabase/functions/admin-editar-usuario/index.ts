@@ -69,7 +69,6 @@ Deno.serve(async (req) => {
           headers: { ...corsHeaders, 'Content-Type': 'application/json' },
         })
       }
-      cambios.push('email')
     }
 
     // 2. Validar contraseña si viene
@@ -120,22 +119,41 @@ Deno.serve(async (req) => {
       cambios.push('vigencia')
     }
 
-    // Obtener suscripción actual para auditoría
+    // Obtener estado actual en Auth y suscripción para evitar cambios innecesarios y registrar auditoría
+    const { data: authActualData, error: authActualError } = await admin.auth.admin.getUserById(usuario_id)
+    if (authActualError || !authActualData?.user) {
+      return new Response(JSON.stringify({ error: 'Usuario no encontrado en autenticación' }), {
+        status: 404,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      })
+    }
+
+    const emailActual = (authActualData.user.email ?? '').trim().toLowerCase()
+    const emailNuevo = email !== undefined ? String(email).trim().toLowerCase() : undefined
+    const emailCambio = emailNuevo !== undefined && emailNuevo !== emailActual
+    if (emailCambio) cambios.push('email')
+    if (nombre_completo !== undefined) cambios.push('nombre_completo')
+
     const { data: suscripcionActual } = await admin
       .from('suscripciones')
-      .select('plan, fecha_inicio, fecha_fin, estado')
+      .select('id, plan, fecha_inicio, fecha_fin, estado')
       .eq('usuario_id', usuario_id)
       .maybeSingle()
 
     // === EJECUTAR CAMBIOS EN ORDEN ===
 
-    // A. Actualizar Auth (email y/o password)
-    if (cambios.includes('email') || cambios.includes('password')) {
-      const authUpdate: { email?: string; password?: string } = {}
-      if (cambios.includes('email')) authUpdate.email = email!.trim().toLowerCase()
-      if (cambios.includes('password')) authUpdate.password = nueva_password!
+    // A. Actualizar Auth (solo si email cambió realmente y/o si se envió nueva contraseña)
+    if (emailCambio || cambios.includes('password')) {
+      const authUpdate: { email?: string; email_confirm?: boolean; password?: string } = {}
+      if (emailCambio) {
+        authUpdate.email = emailNuevo
+        authUpdate.email_confirm = true
+      }
+      if (cambios.includes('password')) {
+        authUpdate.password = nueva_password!
+      }
 
-      const { error: authError } = await admin.auth.admin.updateUser(usuario_id, authUpdate)
+      const { error: authError } = await admin.auth.admin.updateUserById(usuario_id, authUpdate)
       if (authError) {
         const isDuplicate = authError.message?.toLowerCase().includes('already registered') ||
                             authError.message?.toLowerCase().includes('duplicate') ||
@@ -169,7 +187,7 @@ Deno.serve(async (req) => {
           ? new Date(suscripcionActual.fecha_fin)
           : new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
 
-      const { error: suscripcionError } = await admin.from('suscripciones').upsert({
+      const payloadSuscripcion = {
         usuario_id,
         estado: 'activa',
         plan: planNormalizado ?? suscripcionActual?.plan ?? 'personalizado',
@@ -177,7 +195,11 @@ Deno.serve(async (req) => {
         fecha_fin: fechaFin.toISOString(),
         actualizado_por: usuario.id,
         updated_at: new Date().toISOString(),
-      })
+      }
+
+      const { error: suscripcionError } = suscripcionActual?.id
+        ? await admin.from('suscripciones').update(payloadSuscripcion).eq('id', suscripcionActual.id)
+        : await admin.from('suscripciones').insert(payloadSuscripcion)
 
       if (suscripcionError) throw suscripcionError
     }
